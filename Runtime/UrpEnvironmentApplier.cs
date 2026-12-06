@@ -61,8 +61,26 @@ namespace VisualPinball.Unity.Urp
 		}
 #endif
 
+		// the multiplier last asked for, applied again when a room gives the sky back
+		private float _multiplier = 1f;
+
+		/// <summary>A room gave the sky back: it is scaled again as last asked, and its ambient light recomputed.</summary>
+		internal static void RoomChanged()
+		{
+			_instance?.SetSkyIntensity(_instance._multiplier);
+			RefreshAmbient();
+		}
+
+		/// <summary>Recomputes the ambient light from the skybox as it now is.</summary>
+		internal static void RefreshAmbient() => UpdateAmbient();
+
 		public void SetSkyIntensity(float multiplier)
 		{
+			_multiplier = multiplier;
+			// a room's sky is the room's, and is scaled as the room says
+			if (UrpRoomEnvironmentApplier.IsActive) {
+				return;
+			}
 			// another sky since (a different scene, or one swapped in): what was kept belongs to the old one
 			if (_source != null && RenderSettings.skybox != _scaled) {
 				Forget();
