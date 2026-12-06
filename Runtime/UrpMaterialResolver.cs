@@ -42,6 +42,9 @@ namespace VisualPinball.Unity.Urp
 			: (_insertHybridTemplate = Resources.Load<Material>("Materials/VpeUrpInsertHybridTemplate"));
 		private static Material InsertCoverTemplate => _insertCoverTemplate ? _insertCoverTemplate
 			: (_insertCoverTemplate = Resources.Load<Material>("Materials/VpeUrpInsertCoverTemplate"));
+		private static Material _unlitTemplate;
+		private static Material UnlitTemplate => _unlitTemplate ? _unlitTemplate
+			: (_unlitTemplate = Resources.Load<Material>("Materials/VpeUrpUnlitTemplate"));
 
 		private static readonly int BaseColorId = Shader.PropertyToID("_BaseColor");
 		private static readonly int BaseMapId = Shader.PropertyToID("_BaseMap");
@@ -75,7 +78,7 @@ namespace VisualPinball.Unity.Urp
 				VpeMaterialTypes.Metal => true,
 				VpeMaterialTypes.Rubber => true,
 				VpeMaterialTypes.FabricSilk => true,
-				VpeMaterialTypes.Unlit => true,
+				VpeMaterialTypes.Unlit => UnlitTemplate,
 				_ => false,
 			};
 		}
@@ -97,6 +100,9 @@ namespace VisualPinball.Unity.Urp
 			}
 			if (profile.Type == VpeMaterialTypes.Decal) {
 				return BuildDecal(profile, textures, importedMaterial);
+			}
+			if (profile.Type == VpeMaterialTypes.Unlit) {
+				return BuildUnlit(profile.Name, profile.Unlit, textures, importedMaterial);
 			}
 
 			var lit = profile.Lit;
@@ -430,9 +436,37 @@ namespace VisualPinball.Unity.Urp
 			}
 		}
 
-		private static void ApplySurface(Material material, VpeLitProfile lit)
+		// Unlit surfaces (neon signs, screens, painted backdrops): their colour as authored, like HDRP's unlit,
+		// which isn't exposed either.
+		private static Material BuildUnlit(string name, VpeUnlitProfile unlit, IVpeTextureProvider textures, Material imported)
 		{
-			switch (lit.SurfaceType) {
+			if (unlit == null || !UnlitTemplate) {
+				return null;
+			}
+			var material = new Material(UnlitTemplate) { name = name, enableInstancing = true };
+			var baseColor = unlit.BaseColor ?? new VpeColorAndTexture();
+			material.SetColor(BaseColorId, (Color)baseColor.Color);
+			var baseTex = ResolveTexture(baseColor.Texture, textures, imported, "_BaseMap");
+			if (!baseTex && baseColor.Texture != null) {
+				// glTFast's graphs name the glTF's base colour map so
+				baseTex = ResolveTexture((string)null, null, imported, "baseColorTexture");
+			}
+			if (baseTex) {
+				material.SetTexture(BaseMapId, baseTex);
+				ApplyScaleOffset(material, BaseMapId, baseColor.Texture);
+			}
+			ApplySurface(material, unlit.SurfaceType, unlit.AlphaCutoff, VpeBlendModes.Alpha, false);
+			material.SetFloat(CullId, unlit.DoubleSided ? (float)CullMode.Off : (float)CullMode.Back);
+			material.doubleSidedGI = unlit.DoubleSided;
+			return material;
+		}
+
+		private static void ApplySurface(Material material, VpeLitProfile lit)
+			=> ApplySurface(material, lit.SurfaceType, lit.AlphaCutoff, lit.BlendMode, lit.Hdrp?.BlendModePreserveSpecularLighting ?? true);
+
+		private static void ApplySurface(Material material, string surfaceType, float alphaCutoff, string blendMode, bool preserveSpecular)
+		{
+			switch (surfaceType) {
 				case VpeSurfaceTypes.Transparent:
 					material.SetFloat(SurfaceId, 1f);
 					material.SetFloat(AlphaClipId, 0f);
@@ -442,13 +476,13 @@ namespace VisualPinball.Unity.Urp
 					material.SetFloat(ZWriteId, 0f);
 					material.SetOverrideTag("RenderType", "Transparent");
 					material.renderQueue = (int)RenderQueue.Transparent;
-					ApplyBlend(material, lit.BlendMode, lit.Hdrp?.BlendModePreserveSpecularLighting ?? true);
+					ApplyBlend(material, blendMode, preserveSpecular);
 					break;
 
 				case VpeSurfaceTypes.AlphaTest:
 					material.SetFloat(SurfaceId, 0f);
 					material.SetFloat(AlphaClipId, 1f);
-					material.SetFloat(CutoffId, lit.AlphaCutoff);
+					material.SetFloat(CutoffId, alphaCutoff);
 					material.EnableKeyword("_ALPHATEST_ON");
 					material.DisableKeyword("_SURFACE_TYPE_TRANSPARENT");
 					material.DisableKeyword("_TRANSPARENT_RECEIVE_FOG");
