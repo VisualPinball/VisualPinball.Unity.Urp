@@ -130,6 +130,10 @@ namespace VisualPinball.Unity.Urp
 			if (cache != null) {
 				cache[key] = target;
 			}
+			// an import that owns what is derived for it (a room) destroys it with itself; the cache is per import
+			if (provider is IVpeDerivedTextureOwner { AdoptsDerived: true } owner) {
+				owner.Adopt(target);
+			}
 			return target;
 		}
 

@@ -16,9 +16,12 @@
 
 // ReSharper disable CheckNamespace
 
+using System;
 using UnityEngine;
+using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using VisualPinball.Unity;
+using Object = UnityEngine.Object;
 
 namespace VisualPinball.Unity.Urp
 {
@@ -27,8 +30,11 @@ namespace VisualPinball.Unity.Urp
 	/// the sky as the default reflection, and the room's fog. Keeps what it replaces in the render settings and
 	/// puts it back.
 	/// </summary>
-	public sealed class UrpRoomEnvironmentApplier : IVpeRoomEnvironmentApplier
+	public sealed class UrpRoomEnvironmentApplier : IVpeRoomEnvironmentApplier, IVpeRoomLightmapAdapter
 	{
+		private const string LightmapScaleShader = "Shaders/VpeUrpLightmapScale";
+		private static readonly int ScaleId = Shader.PropertyToID("_Scale");
+		private static Material _lightmapScale;
 		private const string SkyboxShader = "Skybox/Cubemap";
 		private static readonly int TexId = Shader.PropertyToID("_Tex");
 		private static readonly int ExposureId = Shader.PropertyToID("_Exposure");
@@ -76,16 +82,26 @@ namespace VisualPinball.Unity.Urp
 
 		public void Apply(VpeRoomEnvironmentFrame frame)
 		{
+			var sky = frame.Sky;
+			var scale = SkyScale(sky.ExposureEv);
+			// what can fail is made first, beside what is shown: the turned reflection. Nothing shown changes
+			// before it is there.
+			var cube = sky.Cubemap != null && sky.Cubemap.dimension == TextureDimension.Cube;
+			RenderTexture made = null;
+			var reflection = cube ? PrepareReflection(sky.Cubemap, sky.Rotation, out made) : null;
+			try {
+				if (_skybox == null) {
+					_skybox = CreateSkybox();
+				}
+			} catch {
+				DestroyObject(made);
+				throw;
+			}
+
 			if (!_applied) {
 				_saved = RenderSettingsState.Capture();
 				_applied = true;
 			}
-			if (_skybox == null) {
-				_skybox = CreateSkybox();
-			}
-
-			var sky = frame.Sky;
-			var scale = SkyScale(sky.ExposureEv);
 			if (_skybox != null) {
 				_skybox.SetTexture(TexId, sky.Cubemap);
 				// the shader declares its exposure as a gamma value and gets it linear in a linear project
@@ -96,10 +112,11 @@ namespace VisualPinball.Unity.Urp
 			}
 			RenderSettings.ambientMode = AmbientMode.Skybox;
 			// the skybox-derived reflection doesn't reach the materials at runtime, so the cubemap is set directly
-			if (sky.Cubemap != null && sky.Cubemap.dimension == TextureDimension.Cube) {
+			if (cube) {
 				RenderSettings.defaultReflectionMode = DefaultReflectionMode.Custom;
-				RenderSettings.customReflectionTexture = Reflection(sky.Cubemap, sky.Rotation);
+				RenderSettings.customReflectionTexture = reflection;
 				RenderSettings.reflectionIntensity = scale;
+				CommitReflection(reflection, made, sky.Cubemap, sky.Rotation);
 			}
 
 			var fog = frame.Fog;
@@ -146,27 +163,39 @@ namespace VisualPinball.Unity.Urp
 			return VpeRoomEnvironment.AddBuiltInProbe(node, exposed);
 		}
 
-		// The sky's cubemap, turned like the sky when the room is turned. Made again only when either changes.
-		private Texture Reflection(Texture cubemap, float rotation)
+		// The sky's cubemap, turned like the sky when the room is turned: the turned copy shown while it still fits,
+		// else a new one in <paramref name="made"/>, beside the shown one until CommitReflection.
+		private Texture PrepareReflection(Texture cubemap, float rotation, out RenderTexture made)
 		{
+			made = null;
 			var yaw = Mathf.Repeat(rotation, 360f);
 			if (Mathf.Min(yaw, 360f - yaw) < 0.01f) {
-				ReleaseReflection();
 				return cubemap;
 			}
 			if (_reflection != null && _reflectionSource == cubemap && Mathf.Abs(Mathf.DeltaAngle(_reflectionYaw, yaw)) < 0.01f) {
 				return _reflection;
 			}
-			ReleaseReflection();
 			if (!VpeCubemapRotation.IsSupported) {
 				Debug.LogWarning("[VPE] Cubemaps can't be turned on this GPU: the room's reflections keep its exported heading.");
 				return cubemap;
 			}
 			// URP's default reflection needs no more than this; it keeps a turn cheap
-			_reflection = VpeCubemapRotation.Rotate(cubemap, Quaternion.Euler(0f, yaw, 0f), 512, "VPE Room Reflection");
-			_reflectionSource = cubemap;
-			_reflectionYaw = yaw;
-			return _reflection;
+			made = VpeCubemapRotation.Rotate(cubemap, Quaternion.Euler(0f, yaw, 0f), 512, "VPE Room Reflection");
+			return made;
+		}
+
+		// The reflection now shown: the turned copy before goes unless it is still the one.
+		private void CommitReflection(Texture shown, RenderTexture made, Texture cubemap, float rotation)
+		{
+			if (shown == _reflection) {
+				return;
+			}
+			ReleaseReflection();
+			if (made != null) {
+				_reflection = made;
+				_reflectionSource = cubemap;
+				_reflectionYaw = Mathf.Repeat(rotation, 360f);
+			}
 		}
 
 		private void ReleaseReflection()
@@ -183,6 +212,115 @@ namespace VisualPinball.Unity.Urp
 			}
 			_reflection = null;
 			_reflectionSource = null;
+		}
+
+		/// <summary>
+		/// A room's lightmap holds HDRP's radiance before its exposure; URP has no exposure and reads lightmaps as
+		/// they are (full HDR lightmaps have no decode multiplier), so they go through the same reference exposure
+		/// as the sky and the probes. The copy is made on the GPU in a small float format, with the lightmap's mips.
+		/// </summary>
+		public Texture2D AdaptLightmap(Texture2D lightmap, long maxBytes)
+		{
+			var scale = UrpPhysicalUnits.ExposureScale;
+			if (!lightmap || Mathf.Abs(scale - 1f) < 1e-4f) {
+				return lightmap;
+			}
+			var format = LightmapFormat();
+			var mips = System.Math.Max(1, lightmap.mipmapCount);
+			long bytes = 0;
+			for (var mip = 0; mip < mips; mip++) {
+				bytes += (long)GraphicsFormatUtility.ComputeMipmapSize(System.Math.Max(1, lightmap.width >> mip), System.Math.Max(1, lightmap.height >> mip), format);
+			}
+			if (bytes > maxBytes) {
+				throw new InvalidPackageException($"The room's lightmap '{lightmap.name}' takes {bytes >> 20} MiB under URP, more than the {maxBytes >> 20} MiB of lighting data left.");
+			}
+			var material = LightmapScaleMaterial();
+			var target = new RenderTexture(new RenderTextureDescriptor(lightmap.width, lightmap.height, format, 0, mips) {
+				useMipMap = mips > 1,
+				autoGenerateMips = false,
+				sRGB = false,
+			}) { name = lightmap.name + " (URP)" };
+			Texture2D copy = null;
+			try {
+				if (!target.Create()) {
+					throw new InvalidOperationException("The room's lightmap can't be converted for URP: no render target.");
+				}
+				material.SetFloat(ScaleId, scale);
+				var previous = RenderTexture.active;
+				try {
+					Graphics.Blit(lightmap, target, material, 0);
+				} finally {
+					RenderTexture.active = previous;
+				}
+				// the scale is linear: the scaled mips are the lightmap's mips scaled
+				if (mips > 1) {
+					target.GenerateMips();
+				}
+				copy = new Texture2D(lightmap.width, lightmap.height, format, mips, TextureCreationFlags.DontInitializePixels | (mips > 1 ? TextureCreationFlags.MipChain : TextureCreationFlags.None)) {
+					name = lightmap.name + " (URP)",
+					wrapMode = lightmap.wrapMode,
+					filterMode = lightmap.filterMode,
+					anisoLevel = lightmap.anisoLevel,
+				};
+				if ((SystemInfo.copyTextureSupport & CopyTextureSupport.RTToTexture) != 0) {
+					// GPU only: the texture keeps no copy in memory
+					copy.Apply(false, true);
+					for (var mip = 0; mip < mips; mip++) {
+						Graphics.CopyTexture(target, 0, mip, copy, 0, mip);
+					}
+				} else {
+					for (var mip = 0; mip < mips; mip++) {
+						var readback = AsyncGPUReadback.Request(target, mip);
+						readback.WaitForCompletion();
+						if (readback.hasError) {
+							throw new InvalidOperationException("The room's lightmap can't be converted for URP: the GPU readback failed.");
+						}
+						copy.SetPixelData(readback.GetData<byte>(), mip);
+					}
+					copy.Apply(false, true);
+				}
+				return copy;
+			} catch {
+				DestroyObject(copy);
+				throw;
+			} finally {
+				target.Release();
+				DestroyObject(target);
+			}
+		}
+
+		// HDR and four bytes a texel where the GPU renders to it (every desktop one), half floats otherwise
+		private static GraphicsFormat LightmapFormat()
+		{
+			const GraphicsFormat packed = GraphicsFormat.B10G11R11_UFloatPack32;
+			return SystemInfo.IsFormatSupported(packed, GraphicsFormatUsage.Render) && SystemInfo.IsFormatSupported(packed, GraphicsFormatUsage.Sample)
+				? packed
+				: GraphicsFormat.R16G16B16A16_SFloat;
+		}
+
+		private static Material LightmapScaleMaterial()
+		{
+			if (_lightmapScale) {
+				return _lightmapScale;
+			}
+			var shader = Resources.Load<Shader>(LightmapScaleShader);
+			if (!shader || !shader.isSupported) {
+				throw new InvalidOperationException($"The room's lightmaps can't be converted for URP: the shader {LightmapScaleShader} is missing.");
+			}
+			_lightmapScale = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
+			return _lightmapScale;
+		}
+
+		private static void DestroyObject(Object obj)
+		{
+			if (!obj) {
+				return;
+			}
+			if (Application.isPlaying) {
+				Object.Destroy(obj);
+			} else {
+				Object.DestroyImmediate(obj);
+			}
 		}
 
 		// A copy of the scene's skybox when it is a cubemap skybox, which the build is known to have; the shader
