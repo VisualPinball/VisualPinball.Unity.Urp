@@ -53,6 +53,7 @@ namespace VisualPinball.Unity.Urp
 			_upscaler = VpeUpscaler.Off;
 			_antiAliasing = -1;
 			_vr = false;
+			_vrCamera = null;
 			ReleaseVrAsset(null, true);
 			DestroyVrVolume();
 			VpeVrGraphics.PipelineScalesResolution = true;
@@ -509,6 +510,9 @@ namespace VisualPinball.Unity.Urp
 			_antiAliasing = Mathf.Clamp(settings.AntiAliasing, 0, 3);
 			_upscaler = (VpeUpscaler)settings.Upscaler;
 			_upscalerQuality = Mathf.Clamp(settings.UpscalerQuality, 0, 3);
+			// only here, where the settings go to the target: cabinet projection callbacks apply other cameras
+			ReleaseVrCamera(_vr ? cam : null);
+			_vrCamera = _vr ? cam : null;
 			ApplyCameraAntialiasing(cam);
 			ApplyVolume(settings);
 			ApplyVrVolume(cam);
@@ -1476,12 +1480,18 @@ namespace VisualPinball.Unity.Urp
 		/// <summary>The chosen anti-aliasing, or what the camera's cabinet projection allows instead.</summary>
 		internal static void ApplyCameraAntialiasing(Camera camera)
 		{
+			// The headset's camera only: cabinet projection callbacks apply other cameras too, which wait for the
+			// desktop, since they share the pipeline asset the profile holds.
+			var vr = _vr && camera != null && camera == _vrCamera;
+			if (_vr && !vr && camera != null) {
+				return;
+			}
 			if (camera == null) {
 				ReleaseVrAsset(null, true);
 				return;
 			}
 			UniversalAdditionalCameraData data;
-			if (_vr) {
+			if (vr) {
 				// a headset's camera gets its anti-aliasing, whether it was set up for URP or not
 				data = camera.GetUniversalAdditionalCameraData();
 			} else if (!camera.TryGetComponent(out data)) {
@@ -1493,7 +1503,7 @@ namespace VisualPinball.Unity.Urp
 			// to just above; it's what the asset had again once the profile no longer applies, or another asset
 			// renders.
 			UniversalRenderPipelineAsset held = null;
-			if (_vr && VpeVrGraphics.Active && GraphicsSettings.currentRenderPipeline is UniversalRenderPipelineAsset pipeline) {
+			if (vr && VpeVrGraphics.Active && GraphicsSettings.currentRenderPipeline is UniversalRenderPipelineAsset pipeline) {
 				if (!VrAssets.ContainsKey(pipeline)) {
 					VrAssets[pipeline] = PipelineStates.TryGetValue(pipeline, out var original)
 						? (original.Msaa, original.Scale)
@@ -1506,7 +1516,7 @@ namespace VisualPinball.Unity.Urp
 			ReleaseVrAsset(held, false);
 			// the table's look (bloom, tone mapping) is a post-process; the upscaler gives the camera its own
 			// switch back on the next apply
-			if (_vr) {
+			if (vr) {
 				data.renderPostProcessing = true;
 				// URP leaves TAA out on a camera that allows dynamic resolution; same restore
 				camera.allowDynamicResolution = false;
@@ -1524,6 +1534,24 @@ namespace VisualPinball.Unity.Urp
 			if (data.antialiasing == AntialiasingMode.TemporalAntiAliasing) {
 				ApplyTemporalAntialiasing(data);
 			}
+		}
+
+		// The headset's camera the profile turned post-processing on and dynamic resolution off for. Another
+		// camera's apply doesn't reach it, so it gets its own values back when the settings go elsewhere.
+		private static Camera _vrCamera;
+
+		private static void ReleaseVrCamera(Camera keep)
+		{
+			if (ReferenceEquals(_vrCamera, null) || _vrCamera == keep) {
+				return;
+			}
+			if (_vrCamera != null && CameraStates.TryGetValue(_vrCamera, out var original)) {
+				_vrCamera.allowDynamicResolution = original.DynamicResolution;
+				if (_vrCamera.TryGetComponent<UniversalAdditionalCameraData>(out var data)) {
+					data.renderPostProcessing = original.PostProcessing;
+				}
+			}
+			_vrCamera = null;
 		}
 
 		// What a headset leaves out of the volumes, in a volume of its own above all others, so the tables'
