@@ -350,6 +350,7 @@ namespace VisualPinball.Unity.Urp
 		{
 			private Material _skybox;
 			private AmbientMode _ambientMode;
+			private SphericalHarmonicsL2 _ambientProbe;
 			private DefaultReflectionMode _reflectionMode;
 			private Texture _customReflection;
 			private float _reflectionIntensity;
@@ -363,6 +364,7 @@ namespace VisualPinball.Unity.Urp
 			public static RenderSettingsState Capture() => new() {
 				_skybox = RenderSettings.skybox,
 				_ambientMode = RenderSettings.ambientMode,
+				_ambientProbe = RenderSettings.ambientProbe,
 				_reflectionMode = RenderSettings.defaultReflectionMode,
 				_customReflection = RenderSettings.customReflectionTexture,
 				_reflectionIntensity = RenderSettings.reflectionIntensity,
@@ -378,6 +380,8 @@ namespace VisualPinball.Unity.Urp
 			{
 				RenderSettings.skybox = _skybox;
 				RenderSettings.ambientMode = _ambientMode;
+				// the ambient light is recomputed from the sky a few frames later: until then, the one from before the room
+				RenderSettings.ambientProbe = _ambientProbe;
 				RenderSettings.defaultReflectionMode = _reflectionMode;
 				RenderSettings.customReflectionTexture = _customReflection;
 				RenderSettings.reflectionIntensity = _reflectionIntensity;

@@ -94,15 +94,16 @@ namespace VisualPinball.Unity.Urp
 			=> Mathf.Log(aperture * aperture / shutterSeconds * 100f / iso, 2f);
 
 		// Registered with VpeLightUnitAdjuster at bootstrap; runs after each restored light
-		// profile has been applied with its authored (HDRP-physical) values.
-		public static void AdjustRestoredLight(Light light)
+		// profile has been applied with its authored (HDRP-physical) values. A room's lights keep their
+		// authored range: the longer reach stands in for the bounce of the table's lamps only.
+		public static void AdjustRestoredLight(Light light, bool room)
 		{
 			if (!light) {
 				return;
 			}
 			ToPunctual(light);
 			light.intensity *= LightScale;
-			if (light.type is LightType.Point or LightType.Spot) {
+			if (!room && light.type is LightType.Point or LightType.Spot) {
 				light.range *= LightRangeMultiplier;
 			}
 		}
