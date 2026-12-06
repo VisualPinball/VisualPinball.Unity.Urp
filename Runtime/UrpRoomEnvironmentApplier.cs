@@ -138,7 +138,13 @@ namespace VisualPinball.Unity.Urp
 			UrpEnvironmentApplier.RoomChanged();
 		}
 
-		public ReflectionProbe AddReflectionProbe(Transform node, in VpeRoomReflectionProbe spec) => VpeRoomEnvironment.AddBuiltInProbe(node, spec);
+		// a probe's texels are radiance, like the sky's: URP sees them through the reference exposure
+		public ReflectionProbe AddReflectionProbe(Transform node, in VpeRoomReflectionProbe spec)
+		{
+			var exposed = spec;
+			exposed.Intensity *= UrpPhysicalUnits.ExposureScale;
+			return VpeRoomEnvironment.AddBuiltInProbe(node, exposed);
+		}
 
 		// The sky's cubemap, turned like the sky when the room is turned. Made again only when either changes.
 		private Texture Reflection(Texture cubemap, float rotation)
