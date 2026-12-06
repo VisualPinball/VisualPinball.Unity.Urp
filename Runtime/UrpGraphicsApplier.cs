@@ -52,6 +52,10 @@ namespace VisualPinball.Unity.Urp
 			EnsureInitialBuildFeaturesCaptured();
 			_upscaler = VpeUpscaler.Off;
 			_antiAliasing = -1;
+			_vr = false;
+			ReleaseVrAsset(null, true);
+			DestroyVrVolume();
+			VpeVrGraphics.PipelineScalesResolution = true;
 			RenderPipelineManager.activeRenderPipelineCreated -= OnRenderPipelineCreated;
 			RenderPipelineManager.activeRenderPipelineCreated += OnRenderPipelineCreated;
 			VpeGraphics.Register(new UrpGraphicsApplier());
@@ -217,7 +221,7 @@ namespace VisualPinball.Unity.Urp
 				return false;
 			}
 			return effect switch {
-				VpeEffect.ScreenSpaceReflections => HasBuildResourcesAndVariants(effect)
+				VpeEffect.ScreenSpaceReflections => !VpeVrGraphics.AppliesTo(VpeGraphics.TargetCamera) && HasBuildResourcesAndVariants(effect)
 					&& HasRendererFeature<ScreenSpaceReflectionRendererFeature>(pipeline),
 				VpeEffect.AmbientOcclusion => HasBuildResourcesAndVariants(effect)
 					&& HasRendererFeature<ScreenSpaceAmbientOcclusion>(pipeline),
@@ -496,11 +500,18 @@ namespace VisualPinball.Unity.Urp
 
 		public void Apply(VpeGraphicsSettings settings)
 		{
+			var cam = VpeGraphics.TargetCamera;
+			// A headset renders its profile, and leaves out what it doesn't render, whatever the host asks for.
+			// Among it the SSR feature, which renders one eye only: its eye index is commented out, it dispatches
+			// one slice and uses view 0's matrices.
+			_vr = VpeVrGraphics.AppliesTo(cam);
+			settings = VpeVrGraphics.ForCamera(settings, cam);
 			_antiAliasing = Mathf.Clamp(settings.AntiAliasing, 0, 3);
 			_upscaler = (VpeUpscaler)settings.Upscaler;
 			_upscalerQuality = Mathf.Clamp(settings.UpscalerQuality, 0, 3);
-			ApplyCameraAntialiasing(Camera.main);
+			ApplyCameraAntialiasing(cam);
 			ApplyVolume(settings);
+			ApplyVrVolume(cam);
 			ApplyRendererFeatures(settings);
 			_shadows = (VpeShadows)Mathf.Clamp(settings.Shadows, 0, 2);
 			ApplyShadows();
@@ -1385,7 +1396,7 @@ namespace VisualPinball.Unity.Urp
 			if (GraphicsSettings.currentRenderPipeline is not UniversalRenderPipelineAsset pipeline) {
 				return;
 			}
-			var ssrEnabled = settings.ScreenSpaceReflections && HasBuildResourcesAndVariants(VpeEffect.ScreenSpaceReflections);
+			var ssrEnabled = !_vr && settings.ScreenSpaceReflections && HasBuildResourcesAndVariants(VpeEffect.ScreenSpaceReflections);
 			var aoEnabled = settings.AmbientOcclusion && HasBuildResourcesAndVariants(VpeEffect.AmbientOcclusion);
 			var giEnabled = settings.ScreenSpaceGlobalIllumination && HasSurfaceCacheRayTracingSupport()
 				&& HasBuildResourcesAndVariants(VpeEffect.ScreenSpaceGlobalIllumination);
@@ -1431,13 +1442,75 @@ namespace VisualPinball.Unity.Urp
 			feature.SetActive(enabled);
 		}
 
+		// Whether the settings went to a headset's camera.
+		private static bool _vr;
+
+		// The pipeline assets a VR profile set the MSAA and the render scale of, with what they had before VPE
+		// changed them. URP renders a headset at its asset's render scale, not the eye textures' scale.
+		private static readonly System.Collections.Generic.Dictionary<UniversalRenderPipelineAsset, (int Msaa, float Scale)> VrAssets = new();
+
+		// Gives the assets other than the one a profile now holds their MSAA and scale back. The current asset's
+		// was just set by the upscaler again, from the same original, unless it didn't run.
+		private static void ReleaseVrAsset(UniversalRenderPipelineAsset held, bool upscalerSkipped)
+		{
+			if (VrAssets.Count == 0) {
+				return;
+			}
+			var current = GraphicsSettings.currentRenderPipeline as UniversalRenderPipelineAsset;
+			var released = new System.Collections.Generic.List<UniversalRenderPipelineAsset>();
+			foreach (var item in VrAssets) {
+				if (item.Key == held) {
+					continue;
+				}
+				if (item.Key != null && (item.Key != current || upscalerSkipped)) {
+					item.Key.msaaSampleCount = item.Value.Msaa;
+					item.Key.renderScale = item.Value.Scale;
+				}
+				released.Add(item.Key);
+			}
+			foreach (var asset in released) {
+				VrAssets.Remove(asset);
+			}
+		}
+
 		/// <summary>The chosen anti-aliasing, or what the camera's cabinet projection allows instead.</summary>
 		internal static void ApplyCameraAntialiasing(Camera camera)
 		{
-			if (camera == null || !camera.TryGetComponent<UniversalAdditionalCameraData>(out var data)) {
+			if (camera == null) {
+				ReleaseVrAsset(null, true);
+				return;
+			}
+			UniversalAdditionalCameraData data;
+			if (_vr) {
+				// a headset's camera gets its anti-aliasing, whether it was set up for URP or not
+				data = camera.GetUniversalAdditionalCameraData();
+			} else if (!camera.TryGetComponent(out data)) {
+				ReleaseVrAsset(null, true);
 				return;
 			}
 			var upscaler = ApplyUpscaler(camera, data);
+			// A VR profile's MSAA and resolution scale, on the pipeline asset, which the upscaler gave its own back
+			// to just above; it's what the asset had again once the profile no longer applies, or another asset
+			// renders.
+			UniversalRenderPipelineAsset held = null;
+			if (_vr && VpeVrGraphics.Active && GraphicsSettings.currentRenderPipeline is UniversalRenderPipelineAsset pipeline) {
+				if (!VrAssets.ContainsKey(pipeline)) {
+					VrAssets[pipeline] = PipelineStates.TryGetValue(pipeline, out var original)
+						? (original.Msaa, original.Scale)
+						: (pipeline.msaaSampleCount, pipeline.renderScale);
+				}
+				pipeline.msaaSampleCount = VpeVrGraphics.MsaaSamples;
+				pipeline.renderScale = VpeVrGraphics.Current.ResolutionScale;
+				held = pipeline;
+			}
+			ReleaseVrAsset(held, false);
+			// the table's look (bloom, tone mapping) is a post-process; the upscaler gives the camera its own
+			// switch back on the next apply
+			if (_vr) {
+				data.renderPostProcessing = true;
+				// URP leaves TAA out on a camera that allows dynamic resolution; same restore
+				camera.allowDynamicResolution = false;
+			}
 			if (_antiAliasing >= 0) {
 				var requested = upscaler == VpeUpscaler.Stp ? VpeAntiAliasing.Taa : (VpeAntiAliasing)_antiAliasing;
 				var aa = CabinetProjection.EffectiveAntiAliasing(camera, requested);
@@ -1451,6 +1524,66 @@ namespace VisualPinball.Unity.Urp
 			if (data.antialiasing == AntialiasingMode.TemporalAntiAliasing) {
 				ApplyTemporalAntialiasing(data);
 			}
+		}
+
+		// What a headset leaves out of the volumes, in a volume of its own above all others, so the tables'
+		// profiles keep what they say: no depth of field and no motion blur. Exists while the settings go to a
+		// headset.
+		private static Volume _vrVolume;
+
+		private static void ApplyVrVolume(Camera cam)
+		{
+			if (!_vr) {
+				DestroyVrVolume();
+				return;
+			}
+			var mask = cam != null && cam.TryGetComponent<UniversalAdditionalCameraData>(out var data) ? (int)data.volumeLayerMask : 1;
+			if (mask == 0) {
+				DestroyVrVolume(); // the camera sees no volume
+				return;
+			}
+			if (_vrVolume == null) {
+				var go = new GameObject("VPE VR Volume") { hideFlags = HideFlags.HideAndDontSave };
+				if (Application.isPlaying) {
+					Object.DontDestroyOnLoad(go);
+				}
+				_vrVolume = go.AddComponent<Volume>();
+				_vrVolume.isGlobal = true;
+				_vrVolume.priority = float.MaxValue;
+				var profile = ScriptableObject.CreateInstance<VolumeProfile>();
+				profile.hideFlags = HideFlags.HideAndDontSave;
+				profile.name = "VPE VR";
+				var dof = profile.Add<DepthOfField>();
+				dof.mode.Override(DepthOfFieldMode.Off);
+				var blur = profile.Add<MotionBlur>();
+				blur.intensity.Override(0f);
+				_vrVolume.sharedProfile = profile;
+			}
+			// on a layer the camera sees: its lowest
+			var layer = 0;
+			while ((mask & (1 << layer)) == 0) {
+				layer++;
+			}
+			_vrVolume.gameObject.layer = layer;
+		}
+
+		private static void DestroyVrVolume()
+		{
+			if (ReferenceEquals(_vrVolume, null)) {
+				return;
+			}
+			if (_vrVolume != null) {
+				var profile = _vrVolume.sharedProfile;
+				var go = _vrVolume.gameObject;
+				if (Application.isPlaying) {
+					Object.Destroy(go);
+					Object.Destroy(profile);
+				} else {
+					Object.DestroyImmediate(go);
+					Object.DestroyImmediate(profile);
+				}
+			}
+			_vrVolume = null;
 		}
 
 		// With the whole table in view, wire ramps, rails and plastic edges are thinner than a pixel, and
@@ -1473,7 +1606,7 @@ namespace VisualPinball.Unity.Urp
 			var volumes = UnityEngine.Object.FindObjectsByType<Volume>(FindObjectsInactive.Exclude);
 			Volume best = null;
 			foreach (var volume in volumes) {
-				if (volume.isGlobal && volume.enabled && (best == null || volume.priority > best.priority)) {
+				if (volume.isGlobal && volume.enabled && volume != _vrVolume && (best == null || volume.priority > best.priority)) {
 					best = volume;
 				}
 			}
@@ -1498,6 +1631,11 @@ namespace VisualPinball.Unity.Urp
 				} else {
 					Force(bloom, bloom.intensity, 0f);
 				}
+			}
+			// in VR, reflections are off and the VR volume turns the blur off above the table's volume, which keeps
+			// what it had
+			if (_vr) {
+				return;
 			}
 			ApplyReflectionQuality(profile, settings.ScreenSpaceReflections, (VpeReflectionQuality)Mathf.Clamp(settings.ReflectionQuality, 0, 2));
 #if SURFACE_CACHE_SUPPORTED || UNITY_EDITOR
