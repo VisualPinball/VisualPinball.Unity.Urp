@@ -59,6 +59,9 @@ namespace VisualPinball.Unity.Urp
 			VpeVrGraphics.PipelineScalesResolution = true;
 			RenderPipelineManager.activeRenderPipelineCreated -= OnRenderPipelineCreated;
 			RenderPipelineManager.activeRenderPipelineCreated += OnRenderPipelineCreated;
+			VpeVrGraphics.PipelineFixesEyeTargets = true;
+			VpeVrGraphics.SessionStarting -= SeedVrAsset;
+			VpeVrGraphics.SessionStarting += SeedVrAsset;
 			VpeGraphics.Register(new UrpGraphicsApplier());
 			VpeGraphics.UpscalerSupport = IsUpscalerSupported;
 			VpeGraphics.MotionBlurSupported = true;
@@ -1477,6 +1480,22 @@ namespace VisualPinball.Unity.Urp
 			}
 		}
 
+		// before an XR display's first frame: the pipeline asset (the VR level's, selected by then) has the session's MSAA
+		// and scale already, so the eye targets aren't made twice; given back as the profile's are
+		private static void SeedVrAsset()
+		{
+			if (GraphicsSettings.currentRenderPipeline is not UniversalRenderPipelineAsset pipeline) {
+				return;
+			}
+			if (!VrAssets.ContainsKey(pipeline)) {
+				VrAssets[pipeline] = PipelineStates.TryGetValue(pipeline, out var original)
+					? (original.Msaa, original.Scale)
+					: (pipeline.msaaSampleCount, pipeline.renderScale);
+			}
+			pipeline.msaaSampleCount = VpeVrGraphics.SessionMsaaSamples;
+			pipeline.renderScale = VpeVrGraphics.SessionResolutionScale;
+		}
+
 		/// <summary>The chosen anti-aliasing, or what the camera's cabinet projection allows instead.</summary>
 		internal static void ApplyCameraAntialiasing(Camera camera)
 		{
@@ -1509,8 +1528,9 @@ namespace VisualPinball.Unity.Urp
 						? (original.Msaa, original.Scale)
 						: (pipeline.msaaSampleCount, pipeline.renderScale);
 				}
-				pipeline.msaaSampleCount = VpeVrGraphics.MsaaSamples;
-				pipeline.renderScale = VpeVrGraphics.Current.ResolutionScale;
+				// the session's: a change mid-session would make the eye targets again, which D3D12 doesn't survive
+				pipeline.msaaSampleCount = VpeVrGraphics.SessionMsaaSamples;
+				pipeline.renderScale = VpeVrGraphics.SessionResolutionScale;
 				held = pipeline;
 			}
 			ReleaseVrAsset(held, false);
