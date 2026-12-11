@@ -521,7 +521,6 @@ namespace VisualPinball.Unity.Urp
 		private const float SingleCascadeMaxDistance = 12f;
 		private const float ExtendedRoomBoundsThreshold = 6f; // table+cabinet+backbox fits well under 6 m diagonal
 		private const float MaxShadowRendererSize = 100f; // skip giant sky spheres/terrains while keeping large arcade/VR rooms
-		private const float RoomDiscoveryIntervalSeconds = 5f;
 		private const int SingleShadowCascadeCount = 1;
 		private const int ExtendedShadowCascadeCount = 2;
 
@@ -544,7 +543,6 @@ namespace VisualPinball.Unity.Urp
 			public Matrix4x4 PlayfieldMatrix;
 			public bool HasLocalBounds;
 			public bool HasWorldBounds;
-			public bool HasExtendedRoom;
 
 			public bool Equals(ShadowFitSnapshot other)
 				=> ReferenceEquals(Pipeline, other.Pipeline)
@@ -555,8 +553,7 @@ namespace VisualPinball.Unity.Urp
 					&& Stereo == other.Stereo
 					&& PlayfieldMatrix == other.PlayfieldMatrix
 					&& HasLocalBounds == other.HasLocalBounds
-					&& HasWorldBounds == other.HasWorldBounds
-					&& HasExtendedRoom == other.HasExtendedRoom;
+					&& HasWorldBounds == other.HasWorldBounds;
 		}
 
 		private struct TrackedRoomRenderer
@@ -575,15 +572,18 @@ namespace VisualPinball.Unity.Urp
 		private static bool _hasLocalShadowBounds;
 		private static Vector3 _shadowLocalMin;
 		private static Vector3 _shadowLocalMax;
-		private static bool _hasWorldShadowBounds;
-		private static Vector3 _shadowWorldMin;
-		private static Vector3 _shadowWorldMax;
-		private static bool _hasExtendedRoom;
+		private static bool _hasFallbackTableBounds;
+		private static Vector3 _fallbackTableWorldMin;
+		private static Vector3 _fallbackTableWorldMax;
+		private static Matrix4x4 _lastFallbackTableMatrix;
+		private static bool _hasRoomWorldBounds;
+		private static Vector3 _roomWorldMin;
+		private static Vector3 _roomWorldMax;
 		private static bool _shadowBoundsDirty;
-		private static int _lastSceneRootCount = -1;
+		private static int _lastNonTableHierarchyCount = -1;
 		private static int _lastBoundsCheckFrame = -1;
-		private static float _lastShadowDiscoveryTime = -RoomDiscoveryIntervalSeconds;
 		private static readonly List<TrackedRoomRenderer> TrackedRoomRenderers = new();
+		private static readonly List<GameObject> ReusableSceneRoots = new();
 		private static bool _hasLastShadowFit;
 		private static ShadowFitSnapshot _lastShadowFit;
 
@@ -605,33 +605,69 @@ namespace VisualPinball.Unity.Urp
 			_savedShadowPipelineState = default;
 		}
 
+		private static void RestoreBaselineForExcludedCamera(UniversalRenderPipelineAsset pipeline)
+		{
+			if (pipeline == null || !ReferenceEquals(_savedShadowPipeline, pipeline)) {
+				return;
+			}
+			if (pipeline.shadowCascadeCount != _savedShadowPipelineState.Cascades) {
+				pipeline.shadowCascadeCount = _savedShadowPipelineState.Cascades;
+			}
+			if (pipeline.mainLightShadowmapResolution != _savedShadowPipelineState.Resolution) {
+				pipeline.mainLightShadowmapResolution = _savedShadowPipelineState.Resolution;
+			}
+			if (!Mathf.Approximately(pipeline.shadowDistance, _savedShadowPipelineState.Distance)) {
+				pipeline.shadowDistance = _savedShadowPipelineState.Distance;
+			}
+			if (!Mathf.Approximately(pipeline.cascadeBorder, _savedShadowPipelineState.CascadeBorder)) {
+				pipeline.cascadeBorder = _savedShadowPipelineState.CascadeBorder;
+			}
+			InvalidateShadowFitCache();
+		}
+
 		private static void ClearShadowBounds()
 		{
 			_shadowPlayfield = null;
 			_shadowTableRoot = null;
 			_hasLocalShadowBounds = false;
-			_hasWorldShadowBounds = false;
-			_hasExtendedRoom = false;
+			_hasFallbackTableBounds = false;
+			_lastFallbackTableMatrix = Matrix4x4.identity;
+			_hasRoomWorldBounds = false;
 			_shadowBoundsDirty = false;
-			_lastSceneRootCount = -1;
+			_lastNonTableHierarchyCount = -1;
 			_lastBoundsCheckFrame = -1;
-			_lastShadowDiscoveryTime = -RoomDiscoveryIntervalSeconds;
 			TrackedRoomRenderers.Clear();
 		}
 
 		private static void OnShadowSceneLoaded(Scene scene, LoadSceneMode mode) => _shadowBoundsDirty = true;
 		private static void OnShadowSceneUnloaded(Scene scene) => _shadowBoundsDirty = true;
 
-		private static int CountLoadedSceneRoots()
+		// Sums Transform.hierarchyCount across top-level non-table roots in O(roots) with zero allocations,
+		// detecting room additions/removals at any nesting depth without walking descendants or scanning on unchanged frames.
+		private static int CountNonTableRootHierarchies()
 		{
 			var total = 0;
 			var sceneCount = SceneManager.sceneCount;
 			for (var i = 0; i < sceneCount; i++) {
 				var scene = SceneManager.GetSceneAt(i);
-				if (scene.isLoaded) {
-					total += scene.rootCount;
+				if (!scene.isLoaded) {
+					continue;
+				}
+				ReusableSceneRoots.Clear();
+				scene.GetRootGameObjects(ReusableSceneRoots);
+				for (var j = 0; j < ReusableSceneRoots.Count; j++) {
+					var root = ReusableSceneRoots[j];
+					if (root == null) {
+						continue;
+					}
+					var t = root.transform;
+					if (_shadowTableRoot != null && ReferenceEquals(t, _shadowTableRoot)) {
+						continue;
+					}
+					total += t.hierarchyCount;
 				}
 			}
+			ReusableSceneRoots.Clear();
 			return total;
 		}
 
@@ -683,31 +719,53 @@ namespace VisualPinball.Unity.Urp
 
 		private static void RebuildWorldRoomBoundsFromTracked()
 		{
-			var hasWorld = false;
-			var worldMin = Vector3.zero;
-			var worldMax = Vector3.zero;
+			var hasRoom = false;
+			var roomMin = Vector3.zero;
+			var roomMax = Vector3.zero;
 			for (var i = 0; i < TrackedRoomRenderers.Count; i++) {
 				var entry = TrackedRoomRenderers[i];
 				if (!entry.Active) {
 					continue;
 				}
-				EncapsulateAxisAlignedBox(entry.Bounds.min, entry.Bounds.max, ref worldMin, ref worldMax, ref hasWorld);
+				EncapsulateAxisAlignedBox(entry.Bounds.min, entry.Bounds.max, ref roomMin, ref roomMax, ref hasRoom);
 			}
-			_hasWorldShadowBounds = hasWorld;
-			_shadowWorldMin = worldMin;
-			_shadowWorldMax = worldMax;
+			_hasRoomWorldBounds = hasRoom;
+			_roomWorldMin = roomMin;
+			_roomWorldMax = roomMax;
+		}
 
+		private static bool TryGetCombinedWorldBounds(out Vector3 worldMin, out Vector3 worldMax)
+		{
+			var hasWorld = false;
+			worldMin = Vector3.zero;
+			worldMax = Vector3.zero;
+			if (_hasFallbackTableBounds) {
+				EncapsulateAxisAlignedBox(_fallbackTableWorldMin, _fallbackTableWorldMax, ref worldMin, ref worldMax, ref hasWorld);
+			}
+			if (_hasRoomWorldBounds) {
+				EncapsulateAxisAlignedBox(_roomWorldMin, _roomWorldMax, ref worldMin, ref worldMax, ref hasWorld);
+			}
+			return hasWorld;
+		}
+
+		private static bool ComputeHasExtendedRoom(Matrix4x4 playfieldMatrix)
+		{
 			var hasCombined = false;
 			var combinedMin = Vector3.zero;
 			var combinedMax = Vector3.zero;
 			if (_hasLocalShadowBounds && _shadowPlayfield != null) {
-				EncapsulateTransformedBox(_shadowPlayfield.transform.localToWorldMatrix, _shadowLocalMin, _shadowLocalMax,
+				EncapsulateTransformedBox(playfieldMatrix, _shadowLocalMin, _shadowLocalMax,
 					ref combinedMin, ref combinedMax, ref hasCombined);
 			}
-			if (hasWorld) {
-				EncapsulateAxisAlignedBox(worldMin, worldMax, ref combinedMin, ref combinedMax, ref hasCombined);
+			if (_hasFallbackTableBounds) {
+				EncapsulateAxisAlignedBox(_fallbackTableWorldMin, _fallbackTableWorldMax,
+					ref combinedMin, ref combinedMax, ref hasCombined);
 			}
-			_hasExtendedRoom = hasCombined && (combinedMax - combinedMin).magnitude > ExtendedRoomBoundsThreshold;
+			if (_hasRoomWorldBounds) {
+				EncapsulateAxisAlignedBox(_roomWorldMin, _roomWorldMax,
+					ref combinedMin, ref combinedMax, ref hasCombined);
+			}
+			return hasCombined && (combinedMax - combinedMin).magnitude > ExtendedRoomBoundsThreshold;
 		}
 
 		private static void UnsubscribeShadowCallbacks()
@@ -765,14 +823,10 @@ namespace VisualPinball.Unity.Urp
 			_shadowPlayfield = UnityEngine.Object.FindAnyObjectByType<PlayfieldComponent>();
 			_shadowTableRoot = null;
 			_hasLocalShadowBounds = false;
-			_hasWorldShadowBounds = false;
-			_hasExtendedRoom = false;
+			_hasFallbackTableBounds = false;
+			_hasRoomWorldBounds = false;
 			_shadowBoundsDirty = false;
 			TrackedRoomRenderers.Clear();
-
-			var hasCombined = false;
-			var combinedMin = Vector3.zero;
-			var combinedMax = Vector3.zero;
 
 			var hasValidPlayfieldMatrix = false;
 			var worldToPlayfield = Matrix4x4.identity;
@@ -793,15 +847,16 @@ namespace VisualPinball.Unity.Urp
 				}
 				var table = _shadowPlayfield.GetComponentInParent<TableComponent>();
 				_shadowTableRoot = table != null ? table.transform : _shadowPlayfield.transform;
-				EncapsulateTransformedBox(playfieldToWorld, localMin, localMax, ref combinedMin, ref combinedMax, ref hasCombined);
 			}
 
-			var worldMin = Vector3.zero;
-			var worldMax = Vector3.zero;
+			var fallbackTableMin = Vector3.zero;
+			var fallbackTableMax = Vector3.zero;
+			var roomMin = Vector3.zero;
+			var roomMax = Vector3.zero;
 
-			// Scan renderers once per apply/load/hierarchy change: active table renderers (cabinet, backbox,
-			// ramps) stay in playfield-local space; outside-table room renderers (including initially inactive
-			// ones) are tracked in world space so enabling or animating them updates bounds without rescanning.
+			// Scan renderers on change-driven events: active table renderers (cabinet, backbox, ramps) stay
+			// in playfield-local space (or separate fallback world bounds if the playfield transform is singular);
+			// outside-table room renderers are tracked independently so moving/toggling them never overwrites table bounds.
 			foreach (var renderer in UnityEngine.Object.FindObjectsByType<Renderer>(FindObjectsInactive.Include)) {
 				if (renderer == null) {
 					continue;
@@ -821,9 +876,8 @@ namespace VisualPinball.Unity.Urp
 					if (hasValidPlayfieldMatrix) {
 						EncapsulateTransformedBox(worldToPlayfield, bounds.min, bounds.max, ref localMin, ref localMax, ref _hasLocalShadowBounds);
 					} else {
-						EncapsulateAxisAlignedBox(bounds.min, bounds.max, ref worldMin, ref worldMax, ref _hasWorldShadowBounds);
+						EncapsulateAxisAlignedBox(bounds.min, bounds.max, ref fallbackTableMin, ref fallbackTableMax, ref _hasFallbackTableBounds);
 					}
-					EncapsulateAxisAlignedBox(bounds.min, bounds.max, ref combinedMin, ref combinedMax, ref hasCombined);
 				} else {
 					var active = TryGetActiveRoomRendererBounds(renderer, out var bounds);
 					TrackedRoomRenderers.Add(new TrackedRoomRenderer {
@@ -832,20 +886,22 @@ namespace VisualPinball.Unity.Urp
 						Bounds = active ? bounds : default,
 					});
 					if (active) {
-						EncapsulateAxisAlignedBox(bounds.min, bounds.max, ref worldMin, ref worldMax, ref _hasWorldShadowBounds);
-						EncapsulateAxisAlignedBox(bounds.min, bounds.max, ref combinedMin, ref combinedMax, ref hasCombined);
+						EncapsulateAxisAlignedBox(bounds.min, bounds.max, ref roomMin, ref roomMax, ref _hasRoomWorldBounds);
 					}
 				}
 			}
 
 			_shadowLocalMin = localMin;
 			_shadowLocalMax = localMax;
-			_shadowWorldMin = worldMin;
-			_shadowWorldMax = worldMax;
-			_hasExtendedRoom = hasCombined && (combinedMax - combinedMin).magnitude > ExtendedRoomBoundsThreshold;
-			_lastSceneRootCount = CountLoadedSceneRoots();
+			_fallbackTableWorldMin = fallbackTableMin;
+			_fallbackTableWorldMax = fallbackTableMax;
+			_lastFallbackTableMatrix = _hasFallbackTableBounds && _shadowTableRoot != null
+				? _shadowTableRoot.localToWorldMatrix
+				: Matrix4x4.identity;
+			_roomWorldMin = roomMin;
+			_roomWorldMax = roomMax;
+			_lastNonTableHierarchyCount = CountNonTableRootHierarchies();
 			_lastBoundsCheckFrame = Time.frameCount;
-			_lastShadowDiscoveryTime = Time.realtimeSinceStartup;
 		}
 
 		private static void EncapsulateAxisAlignedBox(Vector3 bMin, Vector3 bMax, ref Vector3 min, ref Vector3 max, ref bool hasBounds)
@@ -880,22 +936,29 @@ namespace VisualPinball.Unity.Urp
 
 		private static void FitShadowsForCamera(ScriptableRenderContext context, Camera camera)
 		{
-			if (_shadows == VpeShadows.Off || !IsShadowRenderingCamera(camera)) {
+			if (_shadows == VpeShadows.Off) {
 				return;
 			}
 			var pipeline = GraphicsSettings.currentRenderPipeline as UniversalRenderPipelineAsset;
 			if (pipeline == null) {
 				return;
 			}
+			if (!IsShadowRenderingCamera(camera)) {
+				// Restore the tier's baseline so Editor Scene view / excluded cameras do not inherit the Game camera's tight fit.
+				RestoreBaselineForExcludedCamera(pipeline);
+				return;
+			}
 			if (!Application.isPlaying || Time.frameCount != _lastBoundsCheckFrame) {
 				_lastBoundsCheckFrame = Time.frameCount;
-				// Immediate discovery on scene load/unload, root count changes, destroyed playfield, or destroyed
-				// room renderers; periodic low-frequency refresh catches exotic in-place component swaps without
-				// walking the scene hierarchy every frame.
+				// Change-driven discovery only (no periodic full-scene polling or hierarchy walks): scene loads/unloads,
+				// lighting/room setup changes, O(roots) hierarchy-count changes, destroyed playfield/room renderers,
+				// or a moved table root while using singular-playfield fallback bounds.
+				var fallbackTableMoved = _hasFallbackTableBounds
+					&& (_shadowTableRoot == null || _shadowTableRoot.localToWorldMatrix != _lastFallbackTableMatrix);
 				var needsDiscovery = _shadowBoundsDirty
-					|| CountLoadedSceneRoots() != _lastSceneRootCount
+					|| CountNonTableRootHierarchies() != _lastNonTableHierarchyCount
 					|| (_hasLocalShadowBounds && _shadowPlayfield == null)
-					|| Time.realtimeSinceStartup - _lastShadowDiscoveryTime >= RoomDiscoveryIntervalSeconds;
+					|| fallbackTableMoved;
 				if (!needsDiscovery && TrackedRoomRenderers.Count > 0) {
 					if (UpdateTrackedRoomBounds(out var roomRemoved)) {
 						InvalidateShadowFitCache();
@@ -909,6 +972,9 @@ namespace VisualPinball.Unity.Urp
 			}
 			ApplyShadowPipeline(pipeline, camera);
 		}
+
+		internal static float EffectiveShadowDistance(float assetDistance, float cameraFarClip)
+			=> cameraFarClip > 0f ? Mathf.Min(assetDistance, cameraFarClip) : assetDistance;
 
 		private static void ResolveEffectiveShadowsForCamera(UniversalRenderPipelineAsset pipeline, Camera camera,
 			out int cascades, out float distance)
@@ -924,13 +990,16 @@ namespace VisualPinball.Unity.Urp
 			var playfieldMatrix = _hasLocalShadowBounds && _shadowPlayfield != null
 				? _shadowPlayfield.transform.localToWorldMatrix
 				: Matrix4x4.identity;
+			var hasWorldBounds = TryGetCombinedWorldBounds(out var worldMin, out var worldMax);
+			var hasExtendedRoom = ComputeHasExtendedRoom(playfieldMatrix);
 			var stereo = camera.stereoEnabled;
 			ComputeShadowFit(camera.transform.position, camera.farClipPlane, playfieldMatrix,
 				_shadowLocalMin, _shadowLocalMax, _hasLocalShadowBounds,
-				_shadowWorldMin, _shadowWorldMax, _hasWorldShadowBounds,
+				worldMin, worldMax, hasWorldBounds,
 				original.CascadeBorder, original.Distance, stereo,
-				out distance, out _);
-			cascades = ResolveShadowCascadeCount(_shadows, distance, stereo, _hasExtendedRoom, original.Cascades, original.Distance);
+				out var assetDistance, out _);
+			distance = EffectiveShadowDistance(assetDistance, camera.farClipPlane);
+			cascades = ResolveShadowCascadeCount(_shadows, distance, stereo, hasExtendedRoom, original.Cascades, original.Distance);
 		}
 
 		private static bool IsShadowRenderingCamera(Camera cam)
@@ -962,6 +1031,7 @@ namespace VisualPinball.Unity.Urp
 			var playfieldMatrix = _hasLocalShadowBounds && _shadowPlayfield != null
 				? _shadowPlayfield.transform.localToWorldMatrix
 				: Matrix4x4.identity;
+			var hasWorldBounds = TryGetCombinedWorldBounds(out var worldMin, out var worldMax);
 			var original = _savedShadowPipelineState;
 			var stereo = activeCamera != null && activeCamera.stereoEnabled;
 			var cameraPosition = activeCamera != null ? activeCamera.transform.position : Vector3.zero;
@@ -975,19 +1045,20 @@ namespace VisualPinball.Unity.Urp
 				Stereo = stereo,
 				PlayfieldMatrix = playfieldMatrix,
 				HasLocalBounds = _hasLocalShadowBounds && activeCamera != null,
-				HasWorldBounds = _hasWorldShadowBounds && activeCamera != null,
-				HasExtendedRoom = _hasExtendedRoom,
+				HasWorldBounds = hasWorldBounds && activeCamera != null,
 			};
 			if (_hasLastShadowFit && _lastShadowFit.Equals(snapshot)) {
 				return;
 			}
+			var hasExtendedRoom = ComputeHasExtendedRoom(playfieldMatrix);
 			ComputeShadowFit(cameraPosition, cameraFarClip, playfieldMatrix,
 				_shadowLocalMin, _shadowLocalMax, snapshot.HasLocalBounds,
-				_shadowWorldMin, _shadowWorldMax, snapshot.HasWorldBounds,
+				worldMin, worldMax, snapshot.HasWorldBounds,
 				original.CascadeBorder, original.Distance, stereo,
-				out var distance, out var effectiveBorder);
-			var cascades = ResolveShadowCascadeCount(_shadows, distance, stereo, _hasExtendedRoom, original.Cascades, original.Distance);
-			WriteShadowPipeline(pipeline, cascades, distance, effectiveBorder, original.Resolution);
+				out var assetDistance, out var effectiveBorder);
+			var effectiveDistance = EffectiveShadowDistance(assetDistance, cameraFarClip);
+			var cascades = ResolveShadowCascadeCount(_shadows, effectiveDistance, stereo, hasExtendedRoom, original.Cascades, original.Distance);
+			WriteShadowPipeline(pipeline, cascades, assetDistance, effectiveBorder, original.Resolution);
 			_lastShadowFit = snapshot;
 			_hasLastShadowFit = true;
 		}
@@ -1147,6 +1218,7 @@ namespace VisualPinball.Unity.Urp
 			if (light != null) {
 				ShadowLights.Remove(light);
 			}
+			_shadowBoundsDirty = true;
 			ApplyLightShadows(light);
 		}
 
