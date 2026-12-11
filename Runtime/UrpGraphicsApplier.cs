@@ -19,6 +19,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -81,7 +82,14 @@ namespace VisualPinball.Unity.Urp
 		private static void RestoreAssets()
 		{
 			foreach (var item in OriginalFeatureStates) {
-				if (item.Key != null) item.Key.SetActive(item.Value);
+				if (item.Key == null) continue;
+				var wasActive = item.Key.isActive;
+				item.Key.SetActive(item.Value);
+#if SURFACE_CACHE_SUPPORTED || UNITY_EDITOR
+				if (item.Key is SurfaceCacheGIRendererFeature && wasActive && !item.Value) {
+					item.Key.Create();
+				}
+#endif
 			}
 			OriginalFeatureStates.Clear();
 			RestoreVolumeOriginals();
@@ -216,12 +224,14 @@ namespace VisualPinball.Unity.Urp
 		}
 
 		// URP 17.7 strips both IRenderPipelineResources and shader variants for SSR, AO, and Surface Cache GI
-		// when every instance of that feature across all build URP assets is inactive at build time.
-		// Snapshot the initial serialized active state once before VPE toggles any feature off at runtime.
+		// when Strip Unused Variants is enabled and every instance of that feature is inactive at build time.
+		// Snapshot the initial serialized active state and surviving build resources once before VPE toggles any feature off.
 		private static bool _initialBuildFeaturesCaptured;
 		private static bool _buildHasActiveSsr;
 		private static bool _buildHasActiveAo;
 		private static bool _buildHasActiveGi;
+		private static bool _buildHasSsrResources;
+		private static bool _buildHasAoResources;
 
 		private static void EnsureInitialBuildFeaturesCaptured()
 		{
@@ -234,6 +244,23 @@ namespace VisualPinball.Unity.Urp
 			for (var i = 0; i < QualitySettings.names.Length; i++) {
 				ScanBuildPipelineFeatures(QualitySettings.GetRenderPipelineAssetAt(i));
 			}
+			_buildHasSsrResources = HasRenderPipelineResource("UnityEngine.Rendering.Universal.ScreenSpaceReflectionPersistentResources");
+			_buildHasAoResources = HasRenderPipelineResource("UnityEngine.Rendering.Universal.ScreenSpaceAmbientOcclusionCoreResources");
+		}
+
+		private static bool HasRenderPipelineResource(string fullTypeName)
+		{
+			var type = typeof(UniversalRenderPipelineAsset).Assembly.GetType(fullTypeName);
+			if (type == null) {
+				return false;
+			}
+			var method = typeof(GraphicsSettings).GetMethod(
+				nameof(GraphicsSettings.GetRenderPipelineSettings),
+				BindingFlags.Public | BindingFlags.Static,
+				null,
+				Type.EmptyTypes,
+				null);
+			return method != null && method.MakeGenericMethod(type).Invoke(null, null) != null;
 		}
 
 		private static void ScanBuildPipelineFeatures(RenderPipelineAsset renderPipeline)
@@ -273,8 +300,8 @@ namespace VisualPinball.Unity.Urp
 #else
 			EnsureInitialBuildFeaturesCaptured();
 			return effect switch {
-				VpeEffect.ScreenSpaceReflections => _buildHasActiveSsr,
-				VpeEffect.AmbientOcclusion => _buildHasActiveAo,
+				VpeEffect.ScreenSpaceReflections => _buildHasActiveSsr || _buildHasSsrResources,
+				VpeEffect.AmbientOcclusion => _buildHasActiveAo || _buildHasAoResources,
 #if SURFACE_CACHE_SUPPORTED
 				// SurfaceCacheGIRendererFeature is kept inactive in Edit Mode so URP's zero-GI pass
 				// does not black out Scene/Game view ambient, while UrpUpscalerBuildResources activates it
@@ -567,6 +594,22 @@ namespace VisualPinball.Unity.Urp
 		// What a volume parameter held before a setting overrode it, with the component it belongs to: a
 		// setting that's turned up again gives the volume's own value back.
 		private static readonly Dictionary<VolumeParameter, (VolumeComponent Owner, Action Restore)> Originals = new(new ByReference());
+		private static readonly Dictionary<VolumeComponent, bool> OriginalComponentActive = new();
+		private static readonly List<(VolumeProfile Profile, VolumeComponent Component)> AddedComponents = new();
+
+		private static void RecordComponentActive(VolumeComponent component)
+		{
+			if (component != null && !OriginalComponentActive.ContainsKey(component)) {
+				OriginalComponentActive[component] = component.active;
+			}
+		}
+
+		private static T AddTrackedComponent<T>(VolumeProfile profile) where T : VolumeComponent
+		{
+			var component = profile.Add<T>();
+			AddedComponents.Add((profile, component));
+			return component;
+		}
 
 		// A volume parameter equals another one with the same value, and its hash changes with its value: as a
 		// key it has to be the object itself.
@@ -604,6 +647,19 @@ namespace VisualPinball.Unity.Urp
 				}
 			}
 			Originals.Clear();
+			foreach (var entry in OriginalComponentActive) {
+				if (entry.Key != null) {
+					entry.Key.active = entry.Value;
+				}
+			}
+			OriginalComponentActive.Clear();
+			for (var i = AddedComponents.Count - 1; i >= 0; i--) {
+				var (profile, component) = AddedComponents[i];
+				if (profile != null && component != null && profile.components.Remove(component)) {
+					UnityEngine.Object.DestroyImmediate(component);
+				}
+			}
+			AddedComponents.Clear();
 		}
 
 		private static void ForgetOrphanedOriginals()
@@ -615,6 +671,14 @@ namespace VisualPinball.Unity.Urp
 			foreach (var parameter in orphaned) {
 				Originals.Remove(parameter);
 			}
+			var orphanedComponents = new List<VolumeComponent>();
+			foreach (var entry in OriginalComponentActive) {
+				if (entry.Key == null) orphanedComponents.Add(entry.Key);
+			}
+			foreach (var component in orphanedComponents) {
+				OriginalComponentActive.Remove(component);
+			}
+			AddedComponents.RemoveAll(entry => entry.Profile == null || entry.Component == null);
 		}
 
 		internal static int ReflectionRaySteps(VpeReflectionQuality quality) => quality switch {
@@ -629,7 +693,9 @@ namespace VisualPinball.Unity.Urp
 				if (!reflectionsEnabled) {
 					return;
 				}
-				ssr = profile.Add<ScreenSpaceReflectionVolumeSettings>();
+				ssr = AddTrackedComponent<ScreenSpaceReflectionVolumeSettings>(profile);
+			} else {
+				RecordComponentActive(ssr);
 			}
 			ssr.active = true;
 			if (!reflectionsEnabled) {
@@ -673,7 +739,9 @@ namespace VisualPinball.Unity.Urp
 				if (!enabled && !IsEffectSupported(VpeEffect.ScreenSpaceGlobalIllumination)) {
 					return;
 				}
-				gi = profile.Add<SurfaceCacheGIVolumeOverride>();
+				gi = AddTrackedComponent<SurfaceCacheGIVolumeOverride>(profile);
+			} else {
+				RecordComponentActive(gi);
 			}
 			gi.active = true;
 			Force(gi, gi.enabled, enabled);
@@ -785,8 +853,12 @@ namespace VisualPinball.Unity.Urp
 			}
 			// The pipeline asset's own volume profile is the stack's default, and an inactive component hands
 			// over to it: bloom that's off needs a component that stays active and says so.
-			if (!profile.TryGet<Bloom>(out var bloom) && !settings.Bloom) {
-				bloom = profile.Add<Bloom>();
+			if (!profile.TryGet<Bloom>(out var bloom)) {
+				if (!settings.Bloom) {
+					bloom = AddTrackedComponent<Bloom>(profile);
+				}
+			} else {
+				RecordComponentActive(bloom);
 			}
 			if (bloom != null) {
 				bloom.active = true;
@@ -806,7 +878,9 @@ namespace VisualPinball.Unity.Urp
 				if (level == VpeMotionBlur.Off) {
 					return;
 				}
-				motionBlur = profile.Add<MotionBlur>();
+				motionBlur = AddTrackedComponent<MotionBlur>(profile);
+			} else {
+				RecordComponentActive(motionBlur);
 			}
 			motionBlur.active = level != VpeMotionBlur.Off;
 			motionBlur.mode.Override(MotionBlurMode.CameraAndObjects);

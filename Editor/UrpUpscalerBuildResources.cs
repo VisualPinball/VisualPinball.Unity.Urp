@@ -180,20 +180,10 @@ namespace VisualPinball.Unity.Urp
 			RetainScriptableStripperSsrBoth(ref list, ref count);
 		}
 
-		private static HashSet<UniversalRenderPipelineAsset> CollectProjectUrpAssets()
+		private static List<UniversalRenderPipelineAsset> CollectProjectUrpAssets()
 		{
-			var assets = new HashSet<UniversalRenderPipelineAsset>();
-			if (GraphicsSettings.defaultRenderPipeline is UniversalRenderPipelineAsset def) {
-				assets.Add(def);
-			}
-			if (GraphicsSettings.currentRenderPipeline is UniversalRenderPipelineAsset cur) {
-				assets.Add(cur);
-			}
-			for (var i = 0; i < QualitySettings.names.Length; i++) {
-				if (QualitySettings.GetRenderPipelineAssetAt(i) is UniversalRenderPipelineAsset tier) {
-					assets.Add(tier);
-				}
-			}
+			var assets = new List<UniversalRenderPipelineAsset>();
+			EditorUserBuildSettings.activeBuildTarget.TryGetRenderPipelineAssets(assets);
 			return assets;
 		}
 
