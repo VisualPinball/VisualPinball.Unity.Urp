@@ -16,32 +16,47 @@
 
 // ReSharper disable CheckNamespace
 
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Runtime.CompilerServices;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.Universal;
+using UrpPipeline = UnityEngine.Rendering.Universal.UniversalRenderPipeline;
+#if SURFACE_CACHE_SUPPORTED || UNITY_EDITOR
+using UnityEngine.Rendering.UnifiedRayTracing;
+#endif
 using VisualPinball.Unity;
 
 namespace VisualPinball.Unity.Urp
 {
 	/// <summary>
 	/// Applies the host app's <see cref="VpeGraphicsSettings"/> to URP at runtime: the game camera's
-	/// anti-aliasing, global Volume bloom, the shadows of the lights around the table and the active
-	/// pipeline's SSR/SSAO renderer features.
+	/// anti-aliasing and upscaler, global Volume bloom/SSR/Surface Cache GI/motion blur, the shadows of
+	/// the lights around the table and the active pipeline's SSR/GTAO/Surface Cache GI renderer features.
 	/// </summary>
 	public sealed class UrpGraphicsApplier : IVpeGraphicsApplier
 	{
+		// Matches UnityEngine.Rendering.Universal.UniversalRenderPipeline.k_UpscalerId_FSR1.
+		private const string UpscalerIdFsr1 = "amd.fsr1";
+
 		[RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
 		private static void Register()
 		{
 			RestoreUpscalerState();
 			RestoreShadowState();
-			Originals.Clear();
+			RestoreVolumeOriginals();
+			EnsureInitialBuildFeaturesCaptured();
 			_upscaler = VpeUpscaler.Off;
 			_antiAliasing = -1;
+			RenderPipelineManager.activeRenderPipelineCreated -= OnRenderPipelineCreated;
+			RenderPipelineManager.activeRenderPipelineCreated += OnRenderPipelineCreated;
 			VpeGraphics.Register(new UrpGraphicsApplier());
 			VpeGraphics.UpscalerSupport = IsUpscalerSupported;
 			VpeGraphics.MotionBlurSupported = true;
 			VpeGraphics.EffectSupport = IsEffectSupported;
+			VpeGraphics.TierEffectSupport = IsEffectSupportedAt;
 			VpeGraphics.EffectiveSettingsSource = DescribeEffective;
 			VpeGraphics.RenderScaleSource = () => GraphicsSettings.currentRenderPipeline is UniversalRenderPipelineAsset p ? p.renderScale : 1f;
 #if UNITY_EDITOR
@@ -54,7 +69,7 @@ namespace VisualPinball.Unity.Urp
 		}
 
 #if UNITY_EDITOR
-		private static readonly System.Collections.Generic.Dictionary<ScriptableRendererFeature, bool> OriginalFeatureStates = new();
+		private static readonly Dictionary<ScriptableRendererFeature, bool> OriginalFeatureStates = new();
 
 		private static void OnEditorPlayModeChanged(UnityEditor.PlayModeStateChange state)
 		{
@@ -69,6 +84,7 @@ namespace VisualPinball.Unity.Urp
 				if (item.Key != null) item.Key.SetActive(item.Value);
 			}
 			OriginalFeatureStates.Clear();
+			RestoreVolumeOriginals();
 			RestoreUpscalerState();
 			RestoreShadowState();
 		}
@@ -82,22 +98,27 @@ namespace VisualPinball.Unity.Urp
 			var stack = VolumeManager.instance.stack;
 			var bloom = stack?.GetComponent<Bloom>();
 			var blur = stack?.GetComponent<MotionBlur>();
-			var features = new System.Collections.Generic.List<string>();
-			var paths = new System.Collections.Generic.List<string>();
+			var features = new List<string>();
+			var paths = new List<string>();
+			var hasActiveGi = false;
 			if (pipeline != null) {
 				foreach (var renderer in pipeline.rendererDataList) {
 					if (renderer == null) continue;
 					if (renderer is UniversalRendererData universal) paths.Add(universal.renderingMode.ToString());
 					foreach (var feature in renderer.rendererFeatures) {
-						if (feature != null && feature.isActive) features.Add(feature.GetType().Name + DescribeFeature(feature, stack));
+						if (feature == null || !feature.isActive) continue;
+						features.Add(feature.GetType().Name + DescribeFeature(feature, stack));
+#if SURFACE_CACHE_SUPPORTED || UNITY_EDITOR
+						if (feature is SurfaceCacheGIRendererFeature) hasActiveGi = true;
+#endif
 					}
 				}
 			}
 			var shadowLights = 0;
-			foreach (var light in Object.FindObjectsByType<Light>(FindObjectsInactive.Exclude)) {
+			foreach (var light in UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Exclude)) {
 				if (light.enabled && light.shadows != LightShadows.None) shadowLights++;
 			}
-			return string.Format(System.Globalization.CultureInfo.InvariantCulture,
+			var text = string.Format(CultureInfo.InvariantCulture,
 				"asset {0}; path {9}; aa {1}; bloom {2:0.###}; features {3}; shadows {4} light(s), {5} cascade(s), main map {6}; motion blur {7:0.##}; scale {8:0.###}",
 				pipeline != null ? pipeline.name : "none",
 				camera.TryGetComponent<UniversalAdditionalCameraData>(out var data) ? data.antialiasing.ToString() : "?",
@@ -107,57 +128,193 @@ namespace VisualPinball.Unity.Urp
 				blur != null && blur.active ? blur.intensity.value : 0f,
 				pipeline != null ? pipeline.renderScale : 1f,
 				paths.Count > 0 ? string.Join("+", paths) : "none");
-		}
-
-		// What a feature's cost hangs on: the steps a reflection ray may take, and the size and blur the
-		// ambient occlusion works with. Both types keep that to themselves, so it is read by name.
-		private static string DescribeFeature(ScriptableRendererFeature feature, VolumeStack stack)
-		{
-			const System.Reflection.BindingFlags fields = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
-			try {
-				switch (feature.GetType().FullName) {
-					case "UniversalScreenSpaceReflection.ScreenSpaceReflection": {
-						var type = feature.GetType().Assembly.GetType(ReflectionVolumeType);
-						var volume = type != null ? stack?.GetComponent(type) : null;
-						return volume?.GetType().GetField("rayMaxIterations")?.GetValue(volume) is VolumeParameter<int> steps ? $" ({steps.value} steps)" : "";
-					}
-					case "UnityEngine.Rendering.Universal.ScreenSpaceAmbientOcclusion": {
-						var settings = feature.GetType().GetField("m_Settings", fields)?.GetValue(feature);
-						if (settings == null) {
-							return "";
-						}
-						var downsample = settings.GetType().GetField("Downsample", fields)?.GetValue(settings);
-						var blurQuality = settings.GetType().GetField("BlurQuality", fields)?.GetValue(settings);
-						// before the lighting it needs the scene's normals ahead of the G-buffer, which draws the scene twice
-						var afterOpaque = settings.GetType().GetField("AfterOpaque", fields)?.GetValue(settings);
-						return $" ({(downsample is true ? "half" : "full")} size, {blurQuality} blur, {(afterOpaque is true ? "after opaques" : "in the lighting")})";
-					}
-				}
-			} catch (System.Exception e) when (e is System.Reflection.TargetException || e is System.FieldAccessException) {
-				// a build that stripped or renamed the field: the feature's name still says it ran
+			if (RenderPipelineManager.currentPipeline is UrpPipeline urp && !string.IsNullOrEmpty(urp.activeUpscalerName)) {
+				text += $"; upscaler {urp.activeUpscalerName}";
 			}
-			return "";
+			var gi = stack?.GetComponent<SurfaceCacheGIVolumeOverride>();
+			var giOn = hasActiveGi && HasSurfaceCacheRayTracingSupport() && gi != null && gi.enabled.value;
+			text += giOn
+				? $"; gi on ({SurfaceCacheBackendName()}, {gi.GetPresetQuality()})"
+				: "; gi off";
+			return text;
 		}
 
-		// SSR and SSAO are renderer features of the active pipeline asset's renderers, which a tier can come
-		// without; URP has no screen-space global illumination.
-		private static bool IsEffectSupported(VpeEffect effect) => effect switch {
-			VpeEffect.ScreenSpaceReflections => HasRendererFeature("UniversalScreenSpaceReflection.ScreenSpaceReflection"),
-			VpeEffect.AmbientOcclusion => HasRendererFeature("UnityEngine.Rendering.Universal.ScreenSpaceAmbientOcclusion"),
-			_ => false,
-		};
-
-		private static bool HasRendererFeature(string typeName)
+		// What a feature's cost hangs on: reflection mode/resolution/marching/steps, GTAO/SSAO quality and
+		// pass timing, and Surface Cache GI backend/samples.
+		internal static string DescribeFeature(ScriptableRendererFeature feature, VolumeStack stack)
 		{
-			if (GraphicsSettings.currentRenderPipeline is not UniversalRenderPipelineAsset pipeline) {
+			switch (feature) {
+				case ScreenSpaceReflectionRendererFeature ssrFeature: {
+					var ssr = stack?.GetComponent<ScreenSpaceReflectionVolumeSettings>();
+					if (ssr == null || ssr.mode.value == ScreenSpaceReflectionVolumeSettings.ReflectionMode.Disabled) {
+						return " (disabled)";
+					}
+					return $" ({ssr.mode.value}, {ssr.resolution.value}, {ssr.marchingMethod.value}, {ssr.maxRaySteps.value} steps, {(ssrFeature.afterOpaque ? "after opaques" : "before opaques")})";
+				}
+				case ScreenSpaceAmbientOcclusion: {
+					var ao = stack?.GetComponent<ScreenSpaceAmbientOcclusionVolumeOverride>();
+					if (ao == null || !ao.IsActive()) {
+						return " (inactive)";
+					}
+					var size = ao.downsample ? "half" : "full";
+					var timing = ao.afterOpaque ? "after opaques" : "in the lighting";
+					if (!ao.IsSSAOMode()) {
+						var path = ao.useComputeShader
+							? $"compute, {ao.directionCount}x{ao.stepCount}, {ao.spatialFilter}{(ao.temporalFilter ? "+temporal" : "")}"
+							: $"fragment, {ao.sampleCount}";
+						return $" (GTAO {ao.quality}, {size} size, {path}, {timing})";
+					}
+					return $" (SSAO {ao.quality}, {size} size, {ao.blurQuality} blur, {timing})";
+				}
+#if SURFACE_CACHE_SUPPORTED || UNITY_EDITOR
+				case SurfaceCacheGIRendererFeature: {
+					if (!HasSurfaceCacheRayTracingSupport()) {
+						return " (unsupported)";
+					}
+					var gi = stack?.GetComponent<SurfaceCacheGIVolumeOverride>();
+					if (gi == null || !gi.enabled.value) {
+						return " (disabled)";
+					}
+					return $" ({SurfaceCacheBackendName()}, {gi.GetPresetQuality()}, intensity {gi.intensity.value.ToString("0.##", CultureInfo.InvariantCulture)}, {gi.lightTransportSampleCount.value} samples, {(gi.lightTransportMultiBounce.value ? "multi-bounce" : "single-bounce")})";
+				}
+#endif
+				default:
+					return "";
+			}
+		}
+
+		// SSR, GTAO/SSAO and Surface Cache GI are renderer features of the pipeline asset's renderers,
+		// which a tier can come without. Surface Cache GI also requires an inline ray tracing backend.
+		private static bool IsEffectSupported(VpeEffect effect) => IsEffectSupported(GraphicsSettings.currentRenderPipeline, effect);
+
+		// The same for a tier that isn't the active one: its asset says what it renders without a switch to it.
+		private static bool IsEffectSupportedAt(int qualityLevel, VpeEffect effect)
+			=> qualityLevel >= 0 && qualityLevel < QualitySettings.names.Length
+				&& IsEffectSupported(QualitySettings.GetRenderPipelineAssetAt(qualityLevel) ?? GraphicsSettings.defaultRenderPipeline, effect);
+
+		private static bool IsEffectSupported(RenderPipelineAsset renderPipeline, VpeEffect effect)
+		{
+			if (renderPipeline is not UniversalRenderPipelineAsset pipeline) {
 				return false;
+			}
+			return effect switch {
+				VpeEffect.ScreenSpaceReflections => HasBuildResourcesAndVariants(effect)
+					&& HasRendererFeature<ScreenSpaceReflectionRendererFeature>(pipeline),
+				VpeEffect.AmbientOcclusion => HasBuildResourcesAndVariants(effect)
+					&& HasRendererFeature<ScreenSpaceAmbientOcclusion>(pipeline),
+#if SURFACE_CACHE_SUPPORTED || UNITY_EDITOR
+				VpeEffect.ScreenSpaceGlobalIllumination => HasBuildResourcesAndVariants(effect)
+					&& HasSurfaceCacheRayTracingSupport()
+					&& HasRendererFeature<SurfaceCacheGIRendererFeature>(pipeline),
+#endif
+				_ => false,
+			};
+		}
+
+		// URP 17.7 strips both IRenderPipelineResources and shader variants for SSR, AO, and Surface Cache GI
+		// when every instance of that feature across all build URP assets is inactive at build time.
+		// Snapshot the initial serialized active state once before VPE toggles any feature off at runtime.
+		private static bool _initialBuildFeaturesCaptured;
+		private static bool _buildHasActiveSsr;
+		private static bool _buildHasActiveAo;
+		private static bool _buildHasActiveGi;
+
+		private static void EnsureInitialBuildFeaturesCaptured()
+		{
+			if (_initialBuildFeaturesCaptured) {
+				return;
+			}
+			_initialBuildFeaturesCaptured = true;
+			ScanBuildPipelineFeatures(GraphicsSettings.defaultRenderPipeline);
+			ScanBuildPipelineFeatures(GraphicsSettings.currentRenderPipeline);
+			for (var i = 0; i < QualitySettings.names.Length; i++) {
+				ScanBuildPipelineFeatures(QualitySettings.GetRenderPipelineAssetAt(i));
+			}
+		}
+
+		private static void ScanBuildPipelineFeatures(RenderPipelineAsset renderPipeline)
+		{
+			if (renderPipeline is not UniversalRenderPipelineAsset pipeline) {
+				return;
 			}
 			foreach (var renderer in pipeline.rendererDataList) {
 				if (renderer == null) {
 					continue;
 				}
 				foreach (var feature in renderer.rendererFeatures) {
-					if (feature != null && feature.GetType().FullName == typeName) {
+					if (feature == null || !feature.isActive) {
+						continue;
+					}
+					switch (feature) {
+						case ScreenSpaceReflectionRendererFeature:
+							_buildHasActiveSsr = true;
+							break;
+						case ScreenSpaceAmbientOcclusion:
+							_buildHasActiveAo = true;
+							break;
+#if SURFACE_CACHE_SUPPORTED || UNITY_EDITOR
+						case SurfaceCacheGIRendererFeature:
+							_buildHasActiveGi = true;
+							break;
+#endif
+					}
+				}
+			}
+		}
+
+		private static bool HasBuildResourcesAndVariants(VpeEffect effect)
+		{
+#if UNITY_EDITOR
+			return true;
+#else
+			EnsureInitialBuildFeaturesCaptured();
+			return effect switch {
+				VpeEffect.ScreenSpaceReflections => _buildHasActiveSsr,
+				VpeEffect.AmbientOcclusion => _buildHasActiveAo,
+#if SURFACE_CACHE_SUPPORTED
+				// SurfaceCacheGIRendererFeature is kept inactive in Edit Mode so URP's zero-GI pass
+				// does not black out Scene/Game view ambient, while UrpUpscalerBuildResources activates it
+				// during builds. RayTracingRenderPipelineResources is stripped by SurfaceCacheGIStripper
+				// if and only if Surface Cache GI was stripped, making it authoritative even in incremental builds.
+				VpeEffect.ScreenSpaceGlobalIllumination => _buildHasActiveGi
+					|| (GraphicsSettings.TryGetRenderPipelineSettings<RayTracingRenderPipelineResources>(out var rtResources) && rtResources != null),
+#endif
+				_ => false,
+			};
+#endif
+		}
+
+		internal static bool HasSurfaceCacheRayTracingSupport()
+		{
+#if SURFACE_CACHE_SUPPORTED || UNITY_EDITOR
+			return RayTracingContext.GetCapabilities(RayTracingBackend.Hardware).HasFlag(CapabilityMask.InlineRayTracing)
+				|| RayTracingContext.GetCapabilities(RayTracingBackend.Compute).HasFlag(CapabilityMask.InlineRayTracing);
+#else
+			return false;
+#endif
+		}
+
+		private static string SurfaceCacheBackendName()
+		{
+#if SURFACE_CACHE_SUPPORTED || UNITY_EDITOR
+			if (RayTracingContext.GetCapabilities(RayTracingBackend.Hardware).HasFlag(CapabilityMask.InlineRayTracing)) {
+				return "hardware";
+			}
+			if (RayTracingContext.GetCapabilities(RayTracingBackend.Compute).HasFlag(CapabilityMask.InlineRayTracing)) {
+				return "compute";
+			}
+#endif
+			return "unsupported";
+		}
+
+		private static bool HasRendererFeature<T>(UniversalRenderPipelineAsset pipeline) where T : ScriptableRendererFeature
+		{
+			foreach (var renderer in pipeline.rendererDataList) {
+				if (renderer == null) {
+					continue;
+				}
+				foreach (var feature in renderer.rendererFeatures) {
+					if (feature is T) {
 						return true;
 					}
 				}
@@ -169,19 +326,19 @@ namespace VisualPinball.Unity.Urp
 		private static int _antiAliasing = -1;
 		private static VpeUpscaler _upscaler;
 		private static int _upscalerQuality;
+		// Default upscaler resolved by the active UniversalRenderPipeline instance before VPE overrode it,
+		// and the ID VPE is currently enforcing (null when upscaling is Off).
+		private static string _pipelineDefaultUpscalerId;
+		private static string _appliedUpscalerId;
 
 		private struct PipelineState
 		{
 			public float Scale;
 			public int Msaa;
-			public UpscalingFilterSelection Filter;
-#if ENABLE_UPSCALER_FRAMEWORK
-			public string Name;
-#endif
 		}
 		private struct CameraState { public bool PostProcessing, DynamicResolution; public VpeUpscaler LastUpscaler; public float LastScale; }
-		private static readonly System.Collections.Generic.Dictionary<UniversalRenderPipelineAsset, PipelineState> PipelineStates = new();
-		private static readonly System.Collections.Generic.Dictionary<Camera, CameraState> CameraStates = new();
+		private static readonly Dictionary<UniversalRenderPipelineAsset, PipelineState> PipelineStates = new();
+		private static readonly Dictionary<Camera, CameraState> CameraStates = new();
 
 		private static bool IsUpscalerSupported(VpeUpscaler upscaler) => upscaler switch {
 			VpeUpscaler.Off => true,
@@ -198,6 +355,36 @@ namespace VisualPinball.Unity.Urp
 			_ => 1f / 3f,
 		};
 
+		// A quality-tier swap constructs a new UniversalRenderPipeline, whose constructor resolves its upscaler
+		// from the asset's m_UpscalerPriority list. Capture that default and re-apply VPE's active choice.
+		private static void OnRenderPipelineCreated()
+		{
+			if (RenderPipelineManager.currentPipeline is not UrpPipeline urp) {
+				return;
+			}
+			_pipelineDefaultUpscalerId = CurrentUpscalerId(urp);
+			if (_appliedUpscalerId != null) {
+				urp.SetUpscaler(_appliedUpscalerId);
+			}
+		}
+
+		private static string CurrentUpscalerId(UrpPipeline urp)
+		{
+			if (urp == null) {
+				return string.Empty;
+			}
+			var name = urp.activeUpscalerName;
+			if (string.IsNullOrEmpty(name)) {
+				return string.Empty;
+			}
+			foreach (var entry in UpscalerRegistry.s_RegisteredUpscalers) {
+				if (entry.Value.DisplayName == name) {
+					return entry.Key;
+				}
+			}
+			return string.Empty;
+		}
+
 		private static void RestoreUpscalerState()
 		{
 			foreach (var item in PipelineStates) {
@@ -205,6 +392,11 @@ namespace VisualPinball.Unity.Urp
 				RestorePipeline(item.Key, item.Value);
 			}
 			PipelineStates.Clear();
+			_appliedUpscalerId = null;
+			if (_pipelineDefaultUpscalerId != null && RenderPipelineManager.currentPipeline is UrpPipeline urp) {
+				urp.SetUpscaler(_pipelineDefaultUpscalerId);
+			}
+			_pipelineDefaultUpscalerId = null;
 			foreach (var item in CameraStates) {
 				if (item.Key == null) continue;
 				item.Key.allowDynamicResolution = item.Value.DynamicResolution;
@@ -217,21 +409,18 @@ namespace VisualPinball.Unity.Urp
 		{
 			pipeline.renderScale = original.Scale;
 			pipeline.msaaSampleCount = original.Msaa;
-			pipeline.upscalingFilter = original.Filter;
-#if ENABLE_UPSCALER_FRAMEWORK
-			pipeline.upscalerName = original.Name;
-#endif
 		}
 
 		private static VpeUpscaler ApplyUpscaler(Camera camera, UniversalAdditionalCameraData data)
 		{
 			if (GraphicsSettings.currentRenderPipeline is not UniversalRenderPipelineAsset pipeline) return VpeUpscaler.Off;
+			var urp = RenderPipelineManager.currentPipeline as UrpPipeline;
 			if (!PipelineStates.TryGetValue(pipeline, out var original)) {
-				original = new PipelineState { Scale = pipeline.renderScale, Msaa = pipeline.msaaSampleCount, Filter = pipeline.upscalingFilter };
-#if ENABLE_UPSCALER_FRAMEWORK
-				original.Name = pipeline.upscalerName;
-#endif
+				original = new PipelineState { Scale = pipeline.renderScale, Msaa = pipeline.msaaSampleCount };
 				PipelineStates.Add(pipeline, original);
+			}
+			if (_pipelineDefaultUpscalerId == null && urp != null) {
+				_pipelineDefaultUpscalerId = CurrentUpscalerId(urp);
 			}
 			if (!CameraStates.TryGetValue(camera, out var cameraOriginal)) {
 				cameraOriginal = new CameraState { PostProcessing = data.renderPostProcessing, DynamicResolution = camera.allowDynamicResolution, LastScale = original.Scale };
@@ -242,6 +431,10 @@ namespace VisualPinball.Unity.Urp
 			if (effective == VpeUpscaler.Stp && (data.renderType == CameraRenderType.Overlay || data.cameraStack?.Count > 0 || CabinetProjection.EffectiveAntiAliasing(camera, VpeAntiAliasing.Taa) != VpeAntiAliasing.Taa)) effective = VpeUpscaler.Off;
 			if (effective == VpeUpscaler.Off) {
 				RestorePipeline(pipeline, original);
+				_appliedUpscalerId = null;
+				if (_pipelineDefaultUpscalerId != null && urp != null) {
+					urp.SetUpscaler(_pipelineDefaultUpscalerId);
+				}
 				if (cameraOriginal.LastUpscaler != VpeUpscaler.Off || !Mathf.Approximately(cameraOriginal.LastScale, original.Scale)) data.resetHistory = true;
 				cameraOriginal.LastUpscaler = VpeUpscaler.Off;
 				cameraOriginal.LastScale = original.Scale;
@@ -252,10 +445,8 @@ namespace VisualPinball.Unity.Urp
 			}
 			pipeline.renderScale = UpscalerScale(_upscalerQuality);
 			pipeline.msaaSampleCount = effective == VpeUpscaler.Stp ? 1 : original.Msaa;
-			pipeline.upscalingFilter = effective == VpeUpscaler.Stp ? UpscalingFilterSelection.STP : UpscalingFilterSelection.FSR;
-#if ENABLE_UPSCALER_FRAMEWORK
-			pipeline.upscalerName = effective == VpeUpscaler.Stp ? "Spatial-Temporal Post-Processing" : "FidelityFX Super Resolution 1.0";
-#endif
+			_appliedUpscalerId = effective == VpeUpscaler.Stp ? STPIUpscaler.registeredId : UpscalerIdFsr1;
+			urp?.SetUpscaler(_appliedUpscalerId);
 			data.renderPostProcessing = true;
 			camera.allowDynamicResolution = false;
 			if (cameraOriginal.LastUpscaler != effective || !Mathf.Approximately(cameraOriginal.LastScale, pipeline.renderScale)) data.resetHistory = true;
@@ -283,8 +474,8 @@ namespace VisualPinball.Unity.Urp
 		// High to give back.
 		private const int LowShadowResolution = 1024;
 		private static VpeShadows _shadows = VpeShadows.High;
-		private static readonly System.Collections.Generic.Dictionary<Light, LightShadows> ShadowLights = new();
-		private static readonly System.Collections.Generic.Dictionary<UniversalRenderPipelineAsset, (int Cascades, int Resolution)> ShadowPipelines = new();
+		private static readonly Dictionary<Light, LightShadows> ShadowLights = new();
+		private static readonly Dictionary<UniversalRenderPipelineAsset, (int Cascades, int Resolution)> ShadowPipelines = new();
 
 		private static void RestoreShadowState()
 		{
@@ -315,14 +506,14 @@ namespace VisualPinball.Unity.Urp
 					pipeline.mainLightShadowmapResolution = original.Resolution;
 				}
 			}
-			var gone = new System.Collections.Generic.List<Light>();
+			var gone = new List<Light>();
 			foreach (var light in ShadowLights.Keys) {
 				if (light == null) gone.Add(light);
 			}
 			foreach (var light in gone) {
 				ShadowLights.Remove(light);
 			}
-			foreach (var light in Object.FindObjectsByType<Light>(FindObjectsInactive.Include)) {
+			foreach (var light in UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Include)) {
 				ApplyLightShadows(light);
 			}
 		}
@@ -371,20 +562,25 @@ namespace VisualPinball.Unity.Urp
 
 		// What a volume parameter held before a setting overrode it, with the component it belongs to: a
 		// setting that's turned up again gives the volume's own value back.
-		private static readonly System.Collections.Generic.Dictionary<VolumeParameter, (VolumeComponent Owner, bool Overridden, object Value)> Originals = new(new ByReference());
+		private static readonly Dictionary<VolumeParameter, (VolumeComponent Owner, Action Restore)> Originals = new(new ByReference());
 
 		// A volume parameter equals another one with the same value, and its hash changes with its value: as a
 		// key it has to be the object itself.
-		private sealed class ByReference : System.Collections.Generic.IEqualityComparer<VolumeParameter>
+		private sealed class ByReference : IEqualityComparer<VolumeParameter>
 		{
 			public bool Equals(VolumeParameter a, VolumeParameter b) => ReferenceEquals(a, b);
-			public int GetHashCode(VolumeParameter parameter) => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(parameter);
+			public int GetHashCode(VolumeParameter parameter) => RuntimeHelpers.GetHashCode(parameter);
 		}
 
 		private static void Force<T>(VolumeComponent owner, VolumeParameter<T> parameter, T value)
 		{
 			if (!Originals.ContainsKey(parameter)) {
-				Originals[parameter] = (owner, parameter.overrideState, parameter.value);
+				var originalOverride = parameter.overrideState;
+				var originalValue = parameter.value;
+				Originals[parameter] = (owner, () => {
+					parameter.value = originalValue;
+					parameter.overrideState = originalOverride;
+				});
 			}
 			parameter.Override(value);
 		}
@@ -392,14 +588,23 @@ namespace VisualPinball.Unity.Urp
 		private static void Release<T>(VolumeParameter<T> parameter)
 		{
 			if (Originals.Remove(parameter, out var original)) {
-				parameter.value = (T)original.Value;
-				parameter.overrideState = original.Overridden;
+				original.Restore();
 			}
+		}
+
+		internal static void RestoreVolumeOriginals()
+		{
+			foreach (var entry in Originals) {
+				if (entry.Value.Owner != null) {
+					entry.Value.Restore();
+				}
+			}
+			Originals.Clear();
 		}
 
 		private static void ForgetOrphanedOriginals()
 		{
-			var orphaned = new System.Collections.Generic.List<VolumeParameter>();
+			var orphaned = new List<VolumeParameter>();
 			foreach (var entry in Originals) {
 				if (entry.Value.Owner == null) orphaned.Add(entry.Key);
 			}
@@ -408,37 +613,77 @@ namespace VisualPinball.Unity.Urp
 			}
 		}
 
-		// The SSR feature is an optional third-party assembly, so its volume component is found by name. Its
-		// rays take up to 256 steps as it comes, and most of them take them all: the cost grows with the
-		// limit (measured at 1440p on an RTX 2080 Ti: 1.3 ms with 64 steps, 3.8 ms with 256) while the picture
-		// hardly does (0.4 % of its pixels differ between the two). The limits are HDRP's, whose tracing this
-		// is; fewer steps mostly shorten long reflections.
-		private const string ReflectionVolumeType = "UniversalScreenSpaceReflection.ScreenSpaceReflectionVolume";
-
 		internal static int ReflectionRaySteps(VpeReflectionQuality quality) => quality switch {
 			VpeReflectionQuality.High => 64,
 			VpeReflectionQuality.Medium => 32,
 			_ => 16,
 		};
 
-		private static void ApplyReflectionQuality(VolumeProfile profile, VpeReflectionQuality quality)
+		private static void ApplyReflectionQuality(VolumeProfile profile, bool reflectionsEnabled, VpeReflectionQuality quality)
 		{
-			foreach (var component in profile.components) {
-				if (component == null || component.GetType().FullName != ReflectionVolumeType) {
-					continue;
+			if (!profile.TryGet<ScreenSpaceReflectionVolumeSettings>(out var ssr)) {
+				if (!reflectionsEnabled) {
+					return;
 				}
-				if (component.GetType().GetField("rayMaxIterations")?.GetValue(component) is not VolumeParameter<int> iterations) {
-					continue;
-				}
-				Force(component, iterations, ReflectionRaySteps(quality));
+				ssr = profile.Add<ScreenSpaceReflectionVolumeSettings>();
 			}
+			ssr.active = true;
+			if (!reflectionsEnabled) {
+				Force(ssr, ssr.mode, ScreenSpaceReflectionVolumeSettings.ReflectionMode.Disabled);
+				Release(ssr.maxRaySteps);
+				Release(ssr.maxRayLength);
+				Release(ssr.resolution);
+				Release(ssr.upscalingMethod);
+				Release(ssr.marchingMethod);
+				Release(ssr.roughnessFilter);
+				return;
+			}
+			var supportsHierarchical = SystemInfo.supportsComputeShaders;
+			Force(ssr, ssr.mode, quality == VpeReflectionQuality.High
+				? ScreenSpaceReflectionVolumeSettings.ReflectionMode.OpaquesAndTransparents
+				: ScreenSpaceReflectionVolumeSettings.ReflectionMode.OpaquesOnly);
+			Force(ssr, ssr.maxRaySteps, ReflectionRaySteps(quality));
+			Force(ssr, ssr.maxRayLength, quality switch {
+				VpeReflectionQuality.High => 30f,
+				VpeReflectionQuality.Medium => 25f,
+				_ => 15f,
+			});
+			Force(ssr, ssr.resolution, quality == VpeReflectionQuality.High
+				? ScreenSpaceReflectionVolumeSettings.Resolution.Full
+				: ScreenSpaceReflectionVolumeSettings.Resolution.Half);
+			Force(ssr, ssr.upscalingMethod, quality == VpeReflectionQuality.Low
+				? ScreenSpaceReflectionVolumeSettings.UpscalingMethod.Bilinear
+				: ScreenSpaceReflectionVolumeSettings.UpscalingMethod.Bilateral);
+			Force(ssr, ssr.marchingMethod, quality == VpeReflectionQuality.Low || !supportsHierarchical
+				? ScreenSpaceReflectionVolumeSettings.MarchingMethod.Linear
+				: ScreenSpaceReflectionVolumeSettings.MarchingMethod.Hierarchical);
+			Force(ssr, ssr.roughnessFilter, quality == VpeReflectionQuality.High
+				? ScreenSpaceReflectionVolumeSettings.RoughReflectionsQuality.GaussianBlur
+				: ScreenSpaceReflectionVolumeSettings.RoughReflectionsQuality.BoxBlur);
+		}
+
+		private static void ApplySurfaceCacheGi(VolumeProfile profile, bool enabled)
+		{
+			if (!profile.TryGet<SurfaceCacheGIVolumeOverride>(out var gi)) {
+				if (!enabled && !IsEffectSupported(VpeEffect.ScreenSpaceGlobalIllumination)) {
+					return;
+				}
+				gi = profile.Add<SurfaceCacheGIVolumeOverride>();
+			}
+			gi.active = true;
+			Force(gi, gi.enabled, enabled);
 		}
 
 		private static void ApplyRendererFeatures(VpeGraphicsSettings settings)
 		{
+			EnsureInitialBuildFeaturesCaptured();
 			if (GraphicsSettings.currentRenderPipeline is not UniversalRenderPipelineAsset pipeline) {
 				return;
 			}
+			var ssrEnabled = settings.ScreenSpaceReflections && HasBuildResourcesAndVariants(VpeEffect.ScreenSpaceReflections);
+			var aoEnabled = settings.AmbientOcclusion && HasBuildResourcesAndVariants(VpeEffect.AmbientOcclusion);
+			var giEnabled = settings.ScreenSpaceGlobalIllumination && HasSurfaceCacheRayTracingSupport()
+				&& HasBuildResourcesAndVariants(VpeEffect.ScreenSpaceGlobalIllumination);
 			foreach (var renderer in pipeline.rendererDataList) {
 				if (renderer == null) {
 					continue;
@@ -447,14 +692,25 @@ namespace VisualPinball.Unity.Urp
 					if (feature == null) {
 						continue;
 					}
-					// SSR is an optional third-party assembly; match its type rather than its editable asset name.
-					switch (feature.GetType().FullName) {
-						case "UniversalScreenSpaceReflection.ScreenSpaceReflection":
-							SetFeatureActive(feature, settings.ScreenSpaceReflections);
+					switch (feature) {
+						case ScreenSpaceReflectionRendererFeature:
+							SetFeatureActive(feature, ssrEnabled);
 							break;
-						case "UnityEngine.Rendering.Universal.ScreenSpaceAmbientOcclusion":
-							SetFeatureActive(feature, settings.AmbientOcclusion);
+						case ScreenSpaceAmbientOcclusion:
+							SetFeatureActive(feature, aoEnabled);
 							break;
+#if SURFACE_CACHE_SUPPORTED || UNITY_EDITOR
+						case SurfaceCacheGIRendererFeature:
+							// Deactivate the feature when GI is off so it does not enqueue its zero-GI pass
+							// (which replaces skybox ambient with black). Call Create() once after deactivation
+							// because SetActive(false) stops AddRenderPasses from running ClearResources().
+							var wasActive = feature.isActive;
+							SetFeatureActive(feature, giEnabled);
+							if (wasActive && !giEnabled) {
+								feature.Create();
+							}
+							break;
+#endif
 					}
 				}
 			}
@@ -509,7 +765,7 @@ namespace VisualPinball.Unity.Urp
 
 		private static void ApplyVolume(VpeGraphicsSettings settings)
 		{
-			var volumes = Object.FindObjectsByType<Volume>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+			var volumes = UnityEngine.Object.FindObjectsByType<Volume>(FindObjectsInactive.Exclude);
 			Volume best = null;
 			foreach (var volume in volumes) {
 				if (volume.isGlobal && volume.enabled && (best == null || volume.priority > best.priority)) {
@@ -534,7 +790,8 @@ namespace VisualPinball.Unity.Urp
 					Force(bloom, bloom.intensity, 0f);
 				}
 			}
-			ApplyReflectionQuality(profile, (VpeReflectionQuality)Mathf.Clamp(settings.ReflectionQuality, 0, 2));
+			ApplyReflectionQuality(profile, settings.ScreenSpaceReflections, (VpeReflectionQuality)Mathf.Clamp(settings.ReflectionQuality, 0, 2));
+			ApplySurfaceCacheGi(profile, settings.ScreenSpaceGlobalIllumination && HasSurfaceCacheRayTracingSupport());
 			// The camera stands still while the balls move, so the blur has to follow the objects' own motion.
 			var level = (VpeMotionBlur)settings.MotionBlur;
 			if (!profile.TryGet<MotionBlur>(out var motionBlur)) {

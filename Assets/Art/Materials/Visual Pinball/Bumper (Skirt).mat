@@ -415,8 +415,7 @@ Material:
     - _CarPaint2_CTSpreads: {r: 1, g: 1, b: 1, a: 0}
     - _ClearcoatNormalMap_SO: {r: 1, g: 1, b: 0, a: 0}
     - _Color: {r: 0.745283, g: 0.7286133, b: 0.66442686, a: 1}
-    - _DiffusionProfileAsset: {r: -1.0489695e-36, g: -3.621176e-36, b: 9.418237e-25,
-        a: 6.583603e+19}
+    - _DiffusionProfileAsset: {r: -1.0489695e-36, g: -3.621176e-36, b: 9.418237e-25, a: 6.583603e+19}
     - _DoubleSidedConstants: {r: 1, g: 1, b: -1, a: 0}
     - _EmissionColor: {r: 1, g: 1, b: 1, a: 1}
     - _EmissiveColor: {r: 0, g: 0, b: 0, a: 1}
@@ -456,7 +455,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: d0353a89b1f911e48b9e16bdc9f2e058, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
-  version: 10
+  version: 11
 --- !u!114 &7091297094133126750
 MonoBehaviour:
   m_ObjectHideFlags: 11

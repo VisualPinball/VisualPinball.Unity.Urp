@@ -165,6 +165,7 @@ namespace VisualPinball.Unity.Urp
 			material.SetFloat(AlphaClipId, 0f);
 			material.DisableKeyword("_ALPHATEST_ON");
 			material.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
+			material.EnableKeyword("_TRANSPARENT_RECEIVE_FOG");
 			material.SetFloat(BlendId, 0f);
 			material.SetFloat(SrcBlendId, (float)BlendMode.SrcAlpha);
 			material.SetFloat(DstBlendId, (float)BlendMode.OneMinusSrcAlpha);
@@ -272,7 +273,7 @@ namespace VisualPinball.Unity.Urp
 			chroma.a = 1f;
 			material.SetColor(EmissionColorId, chroma * (isReflector ? ReflectorGlow : LensGlow));
 			material.EnableKeyword("_EMISSION");
-			material.globalIlluminationFlags = MaterialGlobalIlluminationFlags.RealtimeEmissive;
+			material.globalIlluminationFlags = MaterialGlobalIlluminationFlags.RealtimeIndirectEmission;
 
 			// Keep the lens above the reflector within the transparent queue.
 			material.renderQueue = (int)RenderQueue.Transparent + lit.SortPriority;
@@ -346,7 +347,7 @@ namespace VisualPinball.Unity.Urp
 					material.SetTexture(EmissionMapId, emissiveTex);
 				}
 				material.EnableKeyword("_EMISSION");
-				material.globalIlluminationFlags = MaterialGlobalIlluminationFlags.RealtimeEmissive;
+				material.globalIlluminationFlags = MaterialGlobalIlluminationFlags.RealtimeIndirectEmission;
 			} else {
 				material.globalIlluminationFlags = MaterialGlobalIlluminationFlags.EmissiveIsBlack;
 			}
@@ -404,6 +405,7 @@ namespace VisualPinball.Unity.Urp
 					material.SetFloat(AlphaClipId, 0f);
 					material.DisableKeyword("_ALPHATEST_ON");
 					material.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
+					material.EnableKeyword("_TRANSPARENT_RECEIVE_FOG");
 					material.SetFloat(ZWriteId, 0f);
 					material.SetOverrideTag("RenderType", "Transparent");
 					material.renderQueue = (int)RenderQueue.Transparent;
@@ -416,6 +418,7 @@ namespace VisualPinball.Unity.Urp
 					material.SetFloat(CutoffId, lit.AlphaCutoff);
 					material.EnableKeyword("_ALPHATEST_ON");
 					material.DisableKeyword("_SURFACE_TYPE_TRANSPARENT");
+					material.DisableKeyword("_TRANSPARENT_RECEIVE_FOG");
 					material.SetFloat(SrcBlendId, (float)BlendMode.One);
 					material.SetFloat(DstBlendId, (float)BlendMode.Zero);
 					material.SetFloat(ZWriteId, 1f);
@@ -428,6 +431,7 @@ namespace VisualPinball.Unity.Urp
 					material.SetFloat(AlphaClipId, 0f);
 					material.DisableKeyword("_ALPHATEST_ON");
 					material.DisableKeyword("_SURFACE_TYPE_TRANSPARENT");
+					material.DisableKeyword("_TRANSPARENT_RECEIVE_FOG");
 					material.SetFloat(SrcBlendId, (float)BlendMode.One);
 					material.SetFloat(DstBlendId, (float)BlendMode.Zero);
 					material.SetFloat(ZWriteId, 1f);
