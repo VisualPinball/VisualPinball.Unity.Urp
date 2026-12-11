@@ -273,7 +273,7 @@ namespace VisualPinball.Unity.Urp
 			chroma.a = 1f;
 			material.SetColor(EmissionColorId, chroma * (isReflector ? ReflectorGlow : LensGlow));
 			material.EnableKeyword("_EMISSION");
-			material.globalIlluminationFlags = MaterialGlobalIlluminationFlags.RealtimeIndirectEmission;
+			material.globalIlluminationFlags = MaterialGlobalIlluminationFlags.RealtimeDirectEmission | MaterialGlobalIlluminationFlags.RealtimeIndirectEmission;
 
 			// Keep the lens above the reflector within the transparent queue.
 			material.renderQueue = (int)RenderQueue.Transparent + lit.SortPriority;
@@ -347,7 +347,7 @@ namespace VisualPinball.Unity.Urp
 					material.SetTexture(EmissionMapId, emissiveTex);
 				}
 				material.EnableKeyword("_EMISSION");
-				material.globalIlluminationFlags = MaterialGlobalIlluminationFlags.RealtimeIndirectEmission;
+				material.globalIlluminationFlags = MaterialGlobalIlluminationFlags.RealtimeDirectEmission | MaterialGlobalIlluminationFlags.RealtimeIndirectEmission;
 			} else {
 				material.globalIlluminationFlags = MaterialGlobalIlluminationFlags.EmissiveIsBlack;
 			}
