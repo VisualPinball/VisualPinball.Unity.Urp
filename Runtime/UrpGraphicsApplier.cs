@@ -24,6 +24,7 @@ using System.Runtime.CompilerServices;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.Universal;
+using UnityEngine.SceneManagement;
 using UrpPipeline = UnityEngine.Rendering.Universal.UniversalRenderPipeline;
 #if SURFACE_CACHE_SUPPORTED || UNITY_EDITOR
 using UnityEngine.Rendering.UnifiedRayTracing;
@@ -126,16 +127,22 @@ namespace VisualPinball.Unity.Urp
 			foreach (var light in UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Exclude)) {
 				if (light.enabled && light.shadows != LightShadows.None) shadowLights++;
 			}
+			var shadowCascades = pipeline != null ? pipeline.shadowCascadeCount : 0;
+			var shadowDistance = pipeline != null ? pipeline.shadowDistance : 0f;
+			if (pipeline != null && _shadows != VpeShadows.Off && IsShadowRenderingCamera(camera)) {
+				ResolveEffectiveShadowsForCamera(pipeline, camera, out shadowCascades, out shadowDistance);
+			}
 			var text = string.Format(CultureInfo.InvariantCulture,
-				"asset {0}; path {9}; aa {1}; bloom {2:0.###}; features {3}; shadows {4} light(s), {5} cascade(s), main map {6}; motion blur {7:0.##}; scale {8:0.###}",
+				"asset {0}; path {9}; aa {1}; bloom {2:0.###}; features {3}; shadows {4} light(s), {5} cascade(s) to {10:0.##} m, main map {6}; motion blur {7:0.##}; scale {8:0.###}",
 				pipeline != null ? pipeline.name : "none",
 				camera.TryGetComponent<UniversalAdditionalCameraData>(out var data) ? data.antialiasing.ToString() : "?",
 				bloom != null && bloom.active ? bloom.intensity.value : 0f,
 				features.Count > 0 ? string.Join("+", features) : "none",
-				shadowLights, pipeline != null ? pipeline.shadowCascadeCount : 0, pipeline != null ? pipeline.mainLightShadowmapResolution : 0,
+				shadowLights, shadowCascades, pipeline != null ? pipeline.mainLightShadowmapResolution : 0,
 				blur != null && blur.active ? blur.intensity.value : 0f,
 				pipeline != null ? pipeline.renderScale : 1f,
-				paths.Count > 0 ? string.Join("+", paths) : "none");
+				paths.Count > 0 ? string.Join("+", paths) : "none",
+				shadowDistance);
 			if (RenderPipelineManager.currentPipeline is UrpPipeline urp && !string.IsNullOrEmpty(urp.activeUpscalerName)) {
 				text += $"; upscaler {urp.activeUpscalerName}";
 			}
@@ -500,53 +507,605 @@ namespace VisualPinball.Unity.Urp
 		}
 
 		// The lights around the table (the room's and the studio setups') are the only ones that cast shadows:
-		// the lamps on the table never do. Off takes their shadows away; Low gives them hard edges, and the
-		// main light one small cascade. What the lights and the pipeline asset were set up with is kept, for
-		// High to give back.
+		// the lamps on the table never do. Off takes their shadows away; Low gives them hard edges and a smaller
+		// main map; High keeps soft shadows and full map resolution. Because URP renders directional shadow cascades
+		// uncached every frame, desktop and cabinet views use a single cascade tightly fitted to the playfield,
+		// cabinet/backbox, and any shadowed room geometry (mirroring HDRP's FitToPlayfield), expanding to 2 cascades
+		// only when an extended room or XR setup requires broader shadow coverage. Original pipeline asset values
+		// are preserved for Off, tier switches, and Editor exit.
 		private const int LowShadowResolution = 1024;
+		private const float ShadowDistanceMargin = 0.25f;
+		private const float DefaultShadowDistance = 8f; // without a table or shadowed geometry to fit to
+		private const float MinShadowDistance = 1f;
+		private const float MaxShadowDistance = 50f;
+		private const float SingleCascadeMaxDistance = 12f;
+		private const float ExtendedRoomBoundsThreshold = 6f; // table+cabinet+backbox fits well under 6 m diagonal
+		private const float MaxShadowRendererSize = 100f; // skip giant sky spheres/terrains while keeping large arcade/VR rooms
+		private const float RoomDiscoveryIntervalSeconds = 5f;
+		private const int SingleShadowCascadeCount = 1;
+		private const int ExtendedShadowCascadeCount = 2;
+
+		private struct ShadowPipelineState
+		{
+			public int Cascades;
+			public int Resolution;
+			public float Distance;
+			public float CascadeBorder;
+		}
+
+		private struct ShadowFitSnapshot : IEquatable<ShadowFitSnapshot>
+		{
+			public UniversalRenderPipelineAsset Pipeline;
+			public VpeShadows Shadows;
+			public Camera Camera;
+			public Vector3 CameraPosition;
+			public float CameraFarClip;
+			public bool Stereo;
+			public Matrix4x4 PlayfieldMatrix;
+			public bool HasLocalBounds;
+			public bool HasWorldBounds;
+			public bool HasExtendedRoom;
+
+			public bool Equals(ShadowFitSnapshot other)
+				=> ReferenceEquals(Pipeline, other.Pipeline)
+					&& Shadows == other.Shadows
+					&& ReferenceEquals(Camera, other.Camera)
+					&& CameraPosition == other.CameraPosition
+					&& Mathf.Approximately(CameraFarClip, other.CameraFarClip)
+					&& Stereo == other.Stereo
+					&& PlayfieldMatrix == other.PlayfieldMatrix
+					&& HasLocalBounds == other.HasLocalBounds
+					&& HasWorldBounds == other.HasWorldBounds
+					&& HasExtendedRoom == other.HasExtendedRoom;
+		}
+
+		private struct TrackedRoomRenderer
+		{
+			public Renderer Renderer;
+			public bool Active;
+			public Bounds Bounds;
+		}
+
 		private static VpeShadows _shadows = VpeShadows.High;
 		private static readonly Dictionary<Light, LightShadows> ShadowLights = new();
-		private static readonly Dictionary<UniversalRenderPipelineAsset, (int Cascades, int Resolution)> ShadowPipelines = new();
+		private static UniversalRenderPipelineAsset _savedShadowPipeline;
+		private static ShadowPipelineState _savedShadowPipelineState;
+		private static PlayfieldComponent _shadowPlayfield;
+		private static Transform _shadowTableRoot;
+		private static bool _hasLocalShadowBounds;
+		private static Vector3 _shadowLocalMin;
+		private static Vector3 _shadowLocalMax;
+		private static bool _hasWorldShadowBounds;
+		private static Vector3 _shadowWorldMin;
+		private static Vector3 _shadowWorldMax;
+		private static bool _hasExtendedRoom;
+		private static bool _shadowBoundsDirty;
+		private static int _lastSceneRootCount = -1;
+		private static int _lastBoundsCheckFrame = -1;
+		private static float _lastShadowDiscoveryTime = -RoomDiscoveryIntervalSeconds;
+		private static readonly List<TrackedRoomRenderer> TrackedRoomRenderers = new();
+		private static bool _hasLastShadowFit;
+		private static ShadowFitSnapshot _lastShadowFit;
+
+		private static void InvalidateShadowFitCache()
+		{
+			_hasLastShadowFit = false;
+			_lastShadowFit = default;
+		}
+
+		private static void RestoreSavedShadowPipeline()
+		{
+			if (_savedShadowPipeline != null) {
+				_savedShadowPipeline.shadowCascadeCount = _savedShadowPipelineState.Cascades;
+				_savedShadowPipeline.mainLightShadowmapResolution = _savedShadowPipelineState.Resolution;
+				_savedShadowPipeline.shadowDistance = _savedShadowPipelineState.Distance;
+				_savedShadowPipeline.cascadeBorder = _savedShadowPipelineState.CascadeBorder;
+			}
+			_savedShadowPipeline = null;
+			_savedShadowPipelineState = default;
+		}
+
+		private static void ClearShadowBounds()
+		{
+			_shadowPlayfield = null;
+			_shadowTableRoot = null;
+			_hasLocalShadowBounds = false;
+			_hasWorldShadowBounds = false;
+			_hasExtendedRoom = false;
+			_shadowBoundsDirty = false;
+			_lastSceneRootCount = -1;
+			_lastBoundsCheckFrame = -1;
+			_lastShadowDiscoveryTime = -RoomDiscoveryIntervalSeconds;
+			TrackedRoomRenderers.Clear();
+		}
+
+		private static void OnShadowSceneLoaded(Scene scene, LoadSceneMode mode) => _shadowBoundsDirty = true;
+		private static void OnShadowSceneUnloaded(Scene scene) => _shadowBoundsDirty = true;
+
+		private static int CountLoadedSceneRoots()
+		{
+			var total = 0;
+			var sceneCount = SceneManager.sceneCount;
+			for (var i = 0; i < sceneCount; i++) {
+				var scene = SceneManager.GetSceneAt(i);
+				if (scene.isLoaded) {
+					total += scene.rootCount;
+				}
+			}
+			return total;
+		}
+
+		private static bool TryGetActiveRoomRendererBounds(Renderer r, out Bounds bounds)
+		{
+			bounds = default;
+			if (r == null || !r.enabled || r.forceRenderingOff || !r.gameObject.activeInHierarchy) {
+				return false;
+			}
+			if (r.shadowCastingMode == ShadowCastingMode.Off && !r.receiveShadows) {
+				return false;
+			}
+			bounds = r.bounds;
+			var size = bounds.size;
+			return size.sqrMagnitude > 1e-8f && size.magnitude < MaxShadowRendererSize;
+		}
+
+		// Updates bounds of already-known room renderers (moving/animated props or toggled room meshes) without
+		// rescanning the scene or rebuilding table bounds, reading Renderer.bounds at most once per renderer.
+		private static bool UpdateTrackedRoomBounds(out bool needsDiscovery)
+		{
+			needsDiscovery = false;
+			var changed = false;
+			for (var i = 0; i < TrackedRoomRenderers.Count; i++) {
+				var entry = TrackedRoomRenderers[i];
+				var r = entry.Renderer;
+				if (r == null) {
+					needsDiscovery = true;
+					return false;
+				}
+				var active = TryGetActiveRoomRendererBounds(r, out var currentBounds);
+				if (active != entry.Active) {
+					entry.Active = active;
+					entry.Bounds = active ? currentBounds : default;
+					TrackedRoomRenderers[i] = entry;
+					changed = true;
+				} else if (active && currentBounds != entry.Bounds) {
+					entry.Bounds = currentBounds;
+					TrackedRoomRenderers[i] = entry;
+					changed = true;
+				}
+			}
+			if (!changed) {
+				return false;
+			}
+			RebuildWorldRoomBoundsFromTracked();
+			return true;
+		}
+
+		private static void RebuildWorldRoomBoundsFromTracked()
+		{
+			var hasWorld = false;
+			var worldMin = Vector3.zero;
+			var worldMax = Vector3.zero;
+			for (var i = 0; i < TrackedRoomRenderers.Count; i++) {
+				var entry = TrackedRoomRenderers[i];
+				if (!entry.Active) {
+					continue;
+				}
+				EncapsulateAxisAlignedBox(entry.Bounds.min, entry.Bounds.max, ref worldMin, ref worldMax, ref hasWorld);
+			}
+			_hasWorldShadowBounds = hasWorld;
+			_shadowWorldMin = worldMin;
+			_shadowWorldMax = worldMax;
+
+			var hasCombined = false;
+			var combinedMin = Vector3.zero;
+			var combinedMax = Vector3.zero;
+			if (_hasLocalShadowBounds && _shadowPlayfield != null) {
+				EncapsulateTransformedBox(_shadowPlayfield.transform.localToWorldMatrix, _shadowLocalMin, _shadowLocalMax,
+					ref combinedMin, ref combinedMax, ref hasCombined);
+			}
+			if (hasWorld) {
+				EncapsulateAxisAlignedBox(worldMin, worldMax, ref combinedMin, ref combinedMax, ref hasCombined);
+			}
+			_hasExtendedRoom = hasCombined && (combinedMax - combinedMin).magnitude > ExtendedRoomBoundsThreshold;
+		}
+
+		private static void UnsubscribeShadowCallbacks()
+		{
+			RenderPipelineManager.beginCameraRendering -= FitShadowsForCamera;
+			SceneManager.sceneLoaded -= OnShadowSceneLoaded;
+			SceneManager.sceneUnloaded -= OnShadowSceneUnloaded;
+		}
 
 		private static void RestoreShadowState()
 		{
+			UnsubscribeShadowCallbacks();
+			ClearShadowBounds();
+			InvalidateShadowFitCache();
 			foreach (var item in ShadowLights) {
 				if (item.Key != null) item.Key.shadows = item.Value;
 			}
 			ShadowLights.Clear();
-			foreach (var item in ShadowPipelines) {
-				if (item.Key == null) continue;
-				item.Key.shadowCascadeCount = item.Value.Cascades;
-				item.Key.mainLightShadowmapResolution = item.Value.Resolution;
-			}
-			ShadowPipelines.Clear();
+			RestoreSavedShadowPipeline();
 			_shadows = VpeShadows.High;
 		}
 
 		private static void ApplyShadows()
 		{
-			if (GraphicsSettings.currentRenderPipeline is UniversalRenderPipelineAsset pipeline) {
-				if (_shadows == VpeShadows.Low) {
-					if (!ShadowPipelines.ContainsKey(pipeline)) {
-						ShadowPipelines[pipeline] = (pipeline.shadowCascadeCount, pipeline.mainLightShadowmapResolution);
-					}
-					pipeline.shadowCascadeCount = 1;
-					pipeline.mainLightShadowmapResolution = Mathf.Min(LowShadowResolution, ShadowPipelines[pipeline].Resolution);
-				} else if (ShadowPipelines.Remove(pipeline, out var original)) {
-					pipeline.shadowCascadeCount = original.Cascades;
-					pipeline.mainLightShadowmapResolution = original.Resolution;
-				}
+			UnsubscribeShadowCallbacks();
+			InvalidateShadowFitCache();
+			var pipeline = GraphicsSettings.currentRenderPipeline as UniversalRenderPipelineAsset;
+			if (_shadows == VpeShadows.Off) {
+				ClearShadowBounds();
+				RestoreSavedShadowPipeline();
+			} else {
+				CaptureShadowBounds();
+				ApplyShadowPipeline(pipeline, Camera.main);
+				// Fit per shadow-rendering camera before URP creates camera/shadow data so XR and spectator views never conflict.
+				RenderPipelineManager.beginCameraRendering += FitShadowsForCamera;
+				SceneManager.sceneLoaded += OnShadowSceneLoaded;
+				SceneManager.sceneUnloaded += OnShadowSceneUnloaded;
 			}
-			var gone = new List<Light>();
+			List<Light> gone = null;
 			foreach (var light in ShadowLights.Keys) {
-				if (light == null) gone.Add(light);
+				if (light == null) (gone ??= new List<Light>()).Add(light);
 			}
-			foreach (var light in gone) {
-				ShadowLights.Remove(light);
+			if (gone != null) {
+				foreach (var light in gone) {
+					ShadowLights.Remove(light);
+				}
 			}
 			foreach (var light in UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Include)) {
 				ApplyLightShadows(light);
 			}
+		}
+
+		private static void CaptureShadowBounds()
+		{
+			_shadowPlayfield = UnityEngine.Object.FindAnyObjectByType<PlayfieldComponent>();
+			_shadowTableRoot = null;
+			_hasLocalShadowBounds = false;
+			_hasWorldShadowBounds = false;
+			_hasExtendedRoom = false;
+			_shadowBoundsDirty = false;
+			TrackedRoomRenderers.Clear();
+
+			var hasCombined = false;
+			var combinedMin = Vector3.zero;
+			var combinedMax = Vector3.zero;
+
+			var hasValidPlayfieldMatrix = false;
+			var worldToPlayfield = Matrix4x4.identity;
+			var localMin = Vector3.zero;
+			var localMax = Vector3.zero;
+
+			if (_shadowPlayfield != null) {
+				var p0 = new Vector3(_shadowPlayfield.Left, _shadowPlayfield.Top, 0f).TranslateToWorld();
+				var p1 = new Vector3(_shadowPlayfield.Right, _shadowPlayfield.Bottom, _shadowPlayfield.GlassHeight).TranslateToWorld();
+				localMin = Vector3.Min(p0, p1);
+				localMax = Vector3.Max(p0, p1);
+				_hasLocalShadowBounds = true;
+
+				var playfieldToWorld = _shadowPlayfield.transform.localToWorldMatrix;
+				hasValidPlayfieldMatrix = Mathf.Abs(playfieldToWorld.determinant) > 1e-6f;
+				if (hasValidPlayfieldMatrix) {
+					worldToPlayfield = _shadowPlayfield.transform.worldToLocalMatrix;
+				}
+				var table = _shadowPlayfield.GetComponentInParent<TableComponent>();
+				_shadowTableRoot = table != null ? table.transform : _shadowPlayfield.transform;
+				EncapsulateTransformedBox(playfieldToWorld, localMin, localMax, ref combinedMin, ref combinedMax, ref hasCombined);
+			}
+
+			var worldMin = Vector3.zero;
+			var worldMax = Vector3.zero;
+
+			// Scan renderers once per apply/load/hierarchy change: active table renderers (cabinet, backbox,
+			// ramps) stay in playfield-local space; outside-table room renderers (including initially inactive
+			// ones) are tracked in world space so enabling or animating them updates bounds without rescanning.
+			foreach (var renderer in UnityEngine.Object.FindObjectsByType<Renderer>(FindObjectsInactive.Include)) {
+				if (renderer == null) {
+					continue;
+				}
+				var isTableRenderer = _shadowTableRoot != null && renderer.transform.IsChildOf(_shadowTableRoot);
+				if (isTableRenderer) {
+					if (!renderer.enabled || !renderer.gameObject.activeInHierarchy) {
+						continue;
+					}
+					if (renderer.shadowCastingMode == ShadowCastingMode.Off && !renderer.receiveShadows) {
+						continue;
+					}
+					var bounds = renderer.bounds;
+					if (bounds.size.sqrMagnitude <= 1e-8f || bounds.size.magnitude >= MaxShadowRendererSize) {
+						continue;
+					}
+					if (hasValidPlayfieldMatrix) {
+						EncapsulateTransformedBox(worldToPlayfield, bounds.min, bounds.max, ref localMin, ref localMax, ref _hasLocalShadowBounds);
+					} else {
+						EncapsulateAxisAlignedBox(bounds.min, bounds.max, ref worldMin, ref worldMax, ref _hasWorldShadowBounds);
+					}
+					EncapsulateAxisAlignedBox(bounds.min, bounds.max, ref combinedMin, ref combinedMax, ref hasCombined);
+				} else {
+					var active = TryGetActiveRoomRendererBounds(renderer, out var bounds);
+					TrackedRoomRenderers.Add(new TrackedRoomRenderer {
+						Renderer = renderer,
+						Active = active,
+						Bounds = active ? bounds : default,
+					});
+					if (active) {
+						EncapsulateAxisAlignedBox(bounds.min, bounds.max, ref worldMin, ref worldMax, ref _hasWorldShadowBounds);
+						EncapsulateAxisAlignedBox(bounds.min, bounds.max, ref combinedMin, ref combinedMax, ref hasCombined);
+					}
+				}
+			}
+
+			_shadowLocalMin = localMin;
+			_shadowLocalMax = localMax;
+			_shadowWorldMin = worldMin;
+			_shadowWorldMax = worldMax;
+			_hasExtendedRoom = hasCombined && (combinedMax - combinedMin).magnitude > ExtendedRoomBoundsThreshold;
+			_lastSceneRootCount = CountLoadedSceneRoots();
+			_lastBoundsCheckFrame = Time.frameCount;
+			_lastShadowDiscoveryTime = Time.realtimeSinceStartup;
+		}
+
+		private static void EncapsulateAxisAlignedBox(Vector3 bMin, Vector3 bMax, ref Vector3 min, ref Vector3 max, ref bool hasBounds)
+		{
+			if (!hasBounds) {
+				min = bMin;
+				max = bMax;
+				hasBounds = true;
+				return;
+			}
+			min = Vector3.Min(min, bMin);
+			max = Vector3.Max(max, bMax);
+		}
+
+		private static void EncapsulateTransformedBox(Matrix4x4 matrix, Vector3 bMin, Vector3 bMax, ref Vector3 min, ref Vector3 max, ref bool hasBounds)
+		{
+			for (var i = 0; i < 8; i++) {
+				var corner = matrix.MultiplyPoint3x4(new Vector3(
+					(i & 1) == 0 ? bMin.x : bMax.x,
+					(i & 2) == 0 ? bMin.y : bMax.y,
+					(i & 4) == 0 ? bMin.z : bMax.z));
+				if (!hasBounds) {
+					min = corner;
+					max = corner;
+					hasBounds = true;
+				} else {
+					min = Vector3.Min(min, corner);
+					max = Vector3.Max(max, corner);
+				}
+			}
+		}
+
+		private static void FitShadowsForCamera(ScriptableRenderContext context, Camera camera)
+		{
+			if (_shadows == VpeShadows.Off || !IsShadowRenderingCamera(camera)) {
+				return;
+			}
+			var pipeline = GraphicsSettings.currentRenderPipeline as UniversalRenderPipelineAsset;
+			if (pipeline == null) {
+				return;
+			}
+			if (!Application.isPlaying || Time.frameCount != _lastBoundsCheckFrame) {
+				_lastBoundsCheckFrame = Time.frameCount;
+				// Immediate discovery on scene load/unload, root count changes, destroyed playfield, or destroyed
+				// room renderers; periodic low-frequency refresh catches exotic in-place component swaps without
+				// walking the scene hierarchy every frame.
+				var needsDiscovery = _shadowBoundsDirty
+					|| CountLoadedSceneRoots() != _lastSceneRootCount
+					|| (_hasLocalShadowBounds && _shadowPlayfield == null)
+					|| Time.realtimeSinceStartup - _lastShadowDiscoveryTime >= RoomDiscoveryIntervalSeconds;
+				if (!needsDiscovery && TrackedRoomRenderers.Count > 0) {
+					if (UpdateTrackedRoomBounds(out var roomRemoved)) {
+						InvalidateShadowFitCache();
+					}
+					needsDiscovery = roomRemoved;
+				}
+				if (needsDiscovery) {
+					InvalidateShadowFitCache();
+					CaptureShadowBounds();
+				}
+			}
+			ApplyShadowPipeline(pipeline, camera);
+		}
+
+		private static void ResolveEffectiveShadowsForCamera(UniversalRenderPipelineAsset pipeline, Camera camera,
+			out int cascades, out float distance)
+		{
+			var original = ReferenceEquals(_savedShadowPipeline, pipeline)
+				? _savedShadowPipelineState
+				: new ShadowPipelineState {
+					Cascades = pipeline.shadowCascadeCount,
+					Resolution = pipeline.mainLightShadowmapResolution,
+					Distance = pipeline.shadowDistance,
+					CascadeBorder = pipeline.cascadeBorder,
+				};
+			var playfieldMatrix = _hasLocalShadowBounds && _shadowPlayfield != null
+				? _shadowPlayfield.transform.localToWorldMatrix
+				: Matrix4x4.identity;
+			var stereo = camera.stereoEnabled;
+			ComputeShadowFit(camera.transform.position, camera.farClipPlane, playfieldMatrix,
+				_shadowLocalMin, _shadowLocalMax, _hasLocalShadowBounds,
+				_shadowWorldMin, _shadowWorldMax, _hasWorldShadowBounds,
+				original.CascadeBorder, original.Distance, stereo,
+				out distance, out _);
+			cascades = ResolveShadowCascadeCount(_shadows, distance, stereo, _hasExtendedRoom, original.Cascades, original.Distance);
+		}
+
+		private static bool IsShadowRenderingCamera(Camera cam)
+		{
+			if (cam == null || (cam.cameraType != CameraType.Game && cam.cameraType != CameraType.VR)) {
+				return false;
+			}
+			return !cam.TryGetComponent<UniversalAdditionalCameraData>(out var data) || data.renderShadows;
+		}
+
+		private static void ApplyShadowPipeline(UniversalRenderPipelineAsset pipeline, Camera camera)
+		{
+			if (pipeline == null || _shadows == VpeShadows.Off) {
+				return;
+			}
+			if (!ReferenceEquals(_savedShadowPipeline, pipeline)) {
+				RestoreSavedShadowPipeline();
+				_savedShadowPipeline = pipeline;
+				_savedShadowPipelineState = new ShadowPipelineState {
+					Cascades = pipeline.shadowCascadeCount,
+					Resolution = pipeline.mainLightShadowmapResolution,
+					Distance = pipeline.shadowDistance,
+					CascadeBorder = pipeline.cascadeBorder,
+				};
+				InvalidateShadowFitCache();
+			}
+
+			var activeCamera = IsShadowRenderingCamera(camera) ? camera : null;
+			var playfieldMatrix = _hasLocalShadowBounds && _shadowPlayfield != null
+				? _shadowPlayfield.transform.localToWorldMatrix
+				: Matrix4x4.identity;
+			var original = _savedShadowPipelineState;
+			var stereo = activeCamera != null && activeCamera.stereoEnabled;
+			var cameraPosition = activeCamera != null ? activeCamera.transform.position : Vector3.zero;
+			var cameraFarClip = activeCamera != null ? activeCamera.farClipPlane : 0f;
+			var snapshot = new ShadowFitSnapshot {
+				Pipeline = pipeline,
+				Shadows = _shadows,
+				Camera = activeCamera,
+				CameraPosition = cameraPosition,
+				CameraFarClip = cameraFarClip,
+				Stereo = stereo,
+				PlayfieldMatrix = playfieldMatrix,
+				HasLocalBounds = _hasLocalShadowBounds && activeCamera != null,
+				HasWorldBounds = _hasWorldShadowBounds && activeCamera != null,
+				HasExtendedRoom = _hasExtendedRoom,
+			};
+			if (_hasLastShadowFit && _lastShadowFit.Equals(snapshot)) {
+				return;
+			}
+			ComputeShadowFit(cameraPosition, cameraFarClip, playfieldMatrix,
+				_shadowLocalMin, _shadowLocalMax, snapshot.HasLocalBounds,
+				_shadowWorldMin, _shadowWorldMax, snapshot.HasWorldBounds,
+				original.CascadeBorder, original.Distance, stereo,
+				out var distance, out var effectiveBorder);
+			var cascades = ResolveShadowCascadeCount(_shadows, distance, stereo, _hasExtendedRoom, original.Cascades, original.Distance);
+			WriteShadowPipeline(pipeline, cascades, distance, effectiveBorder, original.Resolution);
+			_lastShadowFit = snapshot;
+			_hasLastShadowFit = true;
+		}
+
+		private static void WriteShadowPipeline(UniversalRenderPipelineAsset pipeline, int cascades, float distance, float cascadeBorder, int originalResolution)
+		{
+			var resolution = _shadows == VpeShadows.Low
+				? Mathf.Min(LowShadowResolution, originalResolution)
+				: originalResolution;
+			if (pipeline.shadowCascadeCount != cascades) {
+				pipeline.shadowCascadeCount = cascades;
+			}
+			if (pipeline.mainLightShadowmapResolution != resolution) {
+				pipeline.mainLightShadowmapResolution = resolution;
+			}
+			if (!Mathf.Approximately(pipeline.shadowDistance, distance)) {
+				pipeline.shadowDistance = distance;
+			}
+			if (!Mathf.Approximately(pipeline.cascadeBorder, cascadeBorder)) {
+				pipeline.cascadeBorder = cascadeBorder;
+			}
+		}
+
+		private static float FarthestTransformedBoxCornerDistanceSq(Vector3 cameraPosition, Matrix4x4 matrix, Vector3 min, Vector3 max)
+		{
+			var farthestSq = 0f;
+			for (var i = 0; i < 8; i++) {
+				var worldCorner = matrix.MultiplyPoint3x4(new Vector3(
+					(i & 1) == 0 ? min.x : max.x,
+					(i & 2) == 0 ? min.y : max.y,
+					(i & 4) == 0 ? min.z : max.z));
+				var distSq = (worldCorner - cameraPosition).sqrMagnitude;
+				if (distSq > farthestSq) {
+					farthestSq = distSq;
+				}
+			}
+			return farthestSq;
+		}
+
+		private static float FarthestWorldBoxCornerDistanceSq(Vector3 cameraPosition, Vector3 min, Vector3 max)
+		{
+			var farthestSq = 0f;
+			for (var i = 0; i < 8; i++) {
+				var worldCorner = new Vector3(
+					(i & 1) == 0 ? min.x : max.x,
+					(i & 2) == 0 ? min.y : max.y,
+					(i & 4) == 0 ? min.z : max.z);
+				var distSq = (worldCorner - cameraPosition).sqrMagnitude;
+				if (distSq > farthestSq) {
+					farthestSq = distSq;
+				}
+			}
+			return farthestSq;
+		}
+
+		// Computes URP shadowDistance and effective cascadeBorder so URP's linear distance fade
+		// (starting at min(shadowDistance, camera.farClipPlane) * (1 - cascadeBorder)) never clips
+		// the farthest playfield, cabinet, or room corner while preserving authored XR fade ranges.
+		internal static void ComputeShadowFit(Vector3 cameraPosition, float cameraFarClip, Matrix4x4 playfieldMatrix,
+			Vector3 localMin, Vector3 localMax, bool hasLocalBounds,
+			Vector3 worldMin, Vector3 worldMax, bool hasWorldBounds,
+			float originalCascadeBorder, float originalDistance, bool stereo,
+			out float shadowDistance, out float effectiveBorder)
+		{
+			var maxDistance = stereo ? Mathf.Max(MaxShadowDistance, originalDistance) : MaxShadowDistance;
+			var border = Mathf.Clamp01(originalCascadeBorder);
+			effectiveBorder = border;
+
+			if (hasLocalBounds || hasWorldBounds) {
+				var farthestSq = 0f;
+				if (hasLocalBounds) {
+					farthestSq = FarthestTransformedBoxCornerDistanceSq(cameraPosition, playfieldMatrix, localMin, localMax);
+				}
+				if (hasWorldBounds) {
+					var worldSq = FarthestWorldBoxCornerDistanceSq(cameraPosition, worldMin, worldMax);
+					if (worldSq > farthestSq) {
+						farthestSq = worldSq;
+					}
+				}
+				var geometryRequired = Mathf.Sqrt(farthestSq) + ShadowDistanceMargin;
+				var desiredDistance = border >= 1f - 1e-4f
+					? geometryRequired
+					: geometryRequired / (1f - border);
+				if (stereo) {
+					// Preserve an authored XR shadow range as a floor on the final distance without turning its fade into a hard cutoff.
+					desiredDistance = Mathf.Max(desiredDistance, originalDistance);
+				}
+				shadowDistance = Mathf.Clamp(desiredDistance, MinShadowDistance, maxDistance);
+
+				// URP clamps effective shadow distance to camera.farClipPlane and starts fading at limit * (1 - border).
+				var effectiveLimit = cameraFarClip > 0f
+					? Mathf.Min(shadowDistance, cameraFarClip)
+					: shadowDistance;
+				if (border >= 1f - 1e-4f) {
+					effectiveBorder = 0f;
+				} else if (effectiveLimit * (1f - border) < geometryRequired) {
+					effectiveBorder = geometryRequired < effectiveLimit
+						? Mathf.Clamp(1f - geometryRequired / effectiveLimit, 0f, border)
+						: 0f;
+				}
+				return;
+			}
+
+			var fallback = stereo ? originalDistance : Mathf.Min(originalDistance, DefaultShadowDistance);
+			shadowDistance = Mathf.Clamp(fallback, MinShadowDistance, maxDistance);
+		}
+
+		internal static int ResolveShadowCascadeCount(VpeShadows shadows, float shadowDistance, bool stereo,
+			bool hasExtendedRoom, int originalCascades, float originalDistance)
+		{
+			if (shadows == VpeShadows.Low) {
+				return SingleShadowCascadeCount;
+			}
+			var needsRoomCascades = hasExtendedRoom && (stereo || shadowDistance > SingleCascadeMaxDistance);
+			var stereoAuthoredExtended = stereo && (originalCascades > SingleShadowCascadeCount || originalDistance > DefaultShadowDistance);
+			return needsRoomCascades || stereoAuthoredExtended
+				? ExtendedShadowCascadeCount
+				: SingleShadowCascadeCount;
 		}
 
 		/// <summary>
