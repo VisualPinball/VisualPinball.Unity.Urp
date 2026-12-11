@@ -161,11 +161,40 @@ namespace VisualPinball.Unity.Urp
 		// returns the authored full-on intensity (the baseline LightComponent remembers), and
 		// SetEmissiveIntensity rebuilds chroma × intensity into the property block.
 
-		private static readonly int EmissionColor = Shader.PropertyToID("_EmissionColor");
+		private const string EmissionColorName = "_EmissionColor";
+		private static readonly int EmissionColor = Shader.PropertyToID(EmissionColorName);
+
+		private static Color ToMaterialEmissionColor(Material target, Color color)
+		{
+			if (QualitySettings.activeColorSpace != ColorSpace.Linear || !target || !target.shader) {
+				return color;
+			}
+			var shader = target.shader;
+			var index = shader.FindPropertyIndex(EmissionColorName);
+			if (index < 0) {
+				return color.linear;
+			}
+			var flags = shader.GetPropertyFlags(index);
+			// Unity auto-linearizes [Gamma]-flagged properties and ordinary (non-[HDR]) Color properties
+			// on GPU upload; [HDR] Color and unflagged Vector properties pass through unchanged.
+			if ((flags & UnityEngine.Rendering.ShaderPropertyFlags.Gamma) != 0) {
+				return color;
+			}
+			var isOrdinaryColor = shader.GetPropertyType(index) == UnityEngine.Rendering.ShaderPropertyType.Color
+				&& (flags & UnityEngine.Rendering.ShaderPropertyFlags.HDR) == 0;
+			return isOrdinaryColor ? color : color.linear;
+		}
 
 		public void SetEmissiveColor(MaterialPropertyBlock propBlock, Color color)
 		{
 			propBlock.SetColor(EmissionColor, color);
+		}
+
+		public void SetEmissiveColor(Material target, Color color)
+		{
+			if (target && target.HasProperty(EmissionColor)) {
+				target.SetColor(EmissionColor, ToMaterialEmissionColor(target, color));
+			}
 		}
 
 		public Color? GetEmissiveColor(Material material)
@@ -186,6 +215,18 @@ namespace VisualPinball.Unity.Urp
 			var chroma = max > 0f ? baseline / max : Color.white;
 			chroma.a = 1f;
 			propBlock.SetColor(EmissionColor, chroma * intensity);
+		}
+
+		public void SetEmissiveIntensity(Material source, Material target, float intensity)
+		{
+			if (!source || !target || !source.HasProperty(EmissionColor) || !target.HasProperty(EmissionColor)) {
+				return;
+			}
+			var baseline = source.GetColor(EmissionColor);
+			var max = baseline.maxColorComponent;
+			var chroma = max > 0f ? baseline / max : Color.white;
+			chroma.a = 1f;
+			target.SetColor(EmissionColor, ToMaterialEmissionColor(target, chroma * intensity));
 		}
 
 		public float GetEmissiveIntensity(Material material)
