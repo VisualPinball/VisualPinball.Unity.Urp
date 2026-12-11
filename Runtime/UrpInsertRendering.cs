@@ -2,23 +2,194 @@
 // Copyright (C) 2026 freezy and VPE Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.Rendering.RenderGraphModule;
 using UnityEngine.Rendering.Universal;
+using Object = UnityEngine.Object;
 
 namespace VisualPinball.Unity.Urp
 {
-	/// <summary>Enables cover refraction only when this camera supplies both scene buffers.</summary>
+	/// <summary>
+	/// Configures URP insert rendering per camera: enables cover refraction only when the camera supplies both
+	/// scene buffers, and enqueues lightweight RenderGraph passes that hoist the 5-tap mip-6 sky average from
+	/// <c>InsertOptics.hlsl</c> into a 1x1 <c>R32_SFloat</c> texture (<c>_VpeSkyAverageTex</c>) after all
+	/// <c>beginCameraRendering</c> callbacks and per-camera shader setup have completed.
+	/// </summary>
 	public static class UrpInsertRendering
 	{
 		private static readonly int SceneColorAvailable = Shader.PropertyToID("_VpeInsertSceneColorAvailable");
+		private static readonly HashSet<ScriptableRenderer> EnqueuedRenderers = new();
+
+		private static ComputeSkyAveragePass _computePass;
+		private static ResetSkyAveragePass _resetPass;
+		private static ComputeShader _shader;
+		private static int _cubeKernel = -1;
+		private static bool _shaderLoadAttempted;
+		private static RenderTexture _skyAverageTex;
+		private static bool _registered;
+
+		private sealed class ComputePassData
+		{
+			public bool Valid;
+			public ComputeShader Shader;
+			public int Kernel;
+			public Texture DefaultCube;
+			public Vector4 DecodeHdr;
+			public RenderTexture Target;
+		}
+
+		private sealed class ResetPassData
+		{
+		}
+
+		private sealed class ComputeSkyAveragePass : ScriptableRenderPass
+		{
+			private ScriptableRenderer _lastRecordedRenderer;
+
+			public ComputeSkyAveragePass()
+			{
+				renderPassEvent = RenderPassEvent.BeforeRendering;
+				requiresIntermediateTexture = false;
+			}
+
+			public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
+			{
+				var cameraData = frameData.Get<UniversalCameraData>();
+				_lastRecordedRenderer = cameraData.renderer;
+				var camera = cameraData.camera;
+				var isOffscreenDepth = camera != null && camera.targetTexture != null && camera.targetTexture.format == RenderTextureFormat.Depth;
+				var valid = false;
+				Texture defaultCube = null;
+				var decodeHdr = Vector4.zero;
+
+				if (camera != null
+					&& camera.cameraType != CameraType.Preview
+					&& !isOffscreenDepth
+					&& VpeInsertSkyAverage.SupportsComputeSkyAverage()
+					&& EnsureComputeShader()) {
+					defaultCube = ReflectionProbe.defaultTexture;
+					if (defaultCube != null && defaultCube.dimension == TextureDimension.Cube && EnsureTexture()) {
+						decodeHdr = ReflectionProbe.defaultTextureHDRDecodeValues;
+						valid = true;
+					}
+				}
+
+				using var builder = renderGraph.AddUnsafePass<ComputePassData>("VPE Insert Sky Average", out var passData);
+				builder.AllowGlobalStateModification(true);
+				builder.AllowPassCulling(false);
+				passData.Valid = valid;
+				passData.Shader = _shader;
+				passData.Kernel = _cubeKernel;
+				passData.DefaultCube = defaultCube;
+				passData.DecodeHdr = decodeHdr;
+				passData.Target = _skyAverageTex;
+
+				builder.SetRenderFunc(static (ComputePassData data, UnsafeGraphContext ctx) => {
+					var cmd = ctx.cmd;
+					if (!data.Valid || data.Target == null) {
+						cmd.SetGlobalFloat(VpeInsertSkyAverage.SkyAverageValidPropertyId, 0f);
+						cmd.SetGlobalFloat(VpeInsertSkyAverage.SkyAveragePropertyId, 0f);
+						return;
+					}
+					cmd.SetComputeTextureParam(data.Shader, data.Kernel, VpeInsertSkyAverage.SkyCubePropertyId, data.DefaultCube);
+					cmd.SetComputeVectorParam(data.Shader, VpeInsertSkyAverage.SkyDecodeHdrPropertyId, data.DecodeHdr);
+					cmd.SetComputeTextureParam(data.Shader, data.Kernel, VpeInsertSkyAverage.SkyAverageTexOutPropertyId, data.Target);
+					cmd.DispatchCompute(data.Shader, data.Kernel, 1, 1, 1);
+					cmd.SetGlobalTexture(VpeInsertSkyAverage.SkyAverageTexPropertyId, data.Target);
+					cmd.SetGlobalFloat(VpeInsertSkyAverage.SkyAverageValidPropertyId, 1f);
+					cmd.SetGlobalFloat(VpeInsertSkyAverage.SkyAveragePropertyId, 0f);
+				});
+			}
+
+			public override void OnCameraCleanup(CommandBuffer cmd)
+			{
+				if (_lastRecordedRenderer != null) {
+					EnqueuedRenderers.Remove(_lastRecordedRenderer);
+					_lastRecordedRenderer = null;
+				}
+			}
+		}
+
+		private sealed class ResetSkyAveragePass : ScriptableRenderPass
+		{
+			public ResetSkyAveragePass()
+			{
+				renderPassEvent = RenderPassEvent.AfterRendering;
+				requiresIntermediateTexture = false;
+			}
+
+			public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
+			{
+				using var builder = renderGraph.AddUnsafePass<ResetPassData>("VPE Insert Sky Average Reset", out _);
+				builder.AllowGlobalStateModification(true);
+				builder.AllowPassCulling(false);
+				builder.SetRenderFunc(static (ResetPassData _, UnsafeGraphContext ctx) => {
+					ctx.cmd.SetGlobalFloat(VpeInsertSkyAverage.SkyAverageValidPropertyId, 0f);
+				});
+			}
+		}
 
 		[RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
 		public static void Register()
 		{
-			RenderPipelineManager.beginCameraRendering -= BeginCameraRendering;
-			RenderPipelineManager.beginCameraRendering += BeginCameraRendering;
+			if (!_registered) {
+				_registered = true;
+				_computePass ??= new ComputeSkyAveragePass();
+				_resetPass ??= new ResetSkyAveragePass();
+				RenderPipelineManager.beginCameraRendering -= BeginCameraRendering;
+				RenderPipelineManager.beginCameraRendering += BeginCameraRendering;
+				RenderPipelineManager.activeRenderPipelineCreated -= OnRenderPipelineChanged;
+				RenderPipelineManager.activeRenderPipelineCreated += OnRenderPipelineChanged;
+				RenderPipelineManager.activeRenderPipelineTypeChanged -= OnRenderPipelineChanged;
+				RenderPipelineManager.activeRenderPipelineTypeChanged += OnRenderPipelineChanged;
+#if UNITY_EDITOR
+				// In the Editor, Application.quitting also fires on Play Mode exit; use EditorApplication.quitting
+				// for full teardown so Scene View cover refraction and sky hoisting stay active when domain reload is off.
+				UnityEditor.EditorApplication.playModeStateChanged -= OnEditorPlayModeChanged;
+				UnityEditor.EditorApplication.playModeStateChanged += OnEditorPlayModeChanged;
+				UnityEditor.EditorApplication.quitting -= Dispose;
+				UnityEditor.EditorApplication.quitting += Dispose;
+				UnityEditor.AssemblyReloadEvents.beforeAssemblyReload -= Dispose;
+				UnityEditor.AssemblyReloadEvents.beforeAssemblyReload += Dispose;
+#else
+				Application.quitting -= Dispose;
+				Application.quitting += Dispose;
+#endif
+			}
+			SyncPipelineState();
 			Shader.SetGlobalFloat(SceneColorAvailable, 0f);
+		}
+
+#if UNITY_EDITOR
+		private static void OnEditorPlayModeChanged(UnityEditor.PlayModeStateChange state)
+		{
+			if (state == UnityEditor.PlayModeStateChange.ExitingPlayMode) {
+				// Keep camera callbacks registered so Scene View refraction and sky hoisting stay active when domain reload is disabled.
+				ResetTransientState();
+			}
+		}
+#endif
+
+		private static void OnRenderPipelineChanged()
+		{
+			SyncPipelineState();
+		}
+
+		private static void SyncPipelineState()
+		{
+			EnqueuedRenderers.Clear();
+			if (GraphicsSettings.currentRenderPipeline is not UniversalRenderPipelineAsset) {
+				ReleaseTexture();
+			}
+		}
+
+		private static void ResetTransientState()
+		{
+			EnqueuedRenderers.Clear();
+			ReleaseTexture();
+			VpeInsertSkyAverage.ResetGlobals();
 		}
 
 		private static void BeginCameraRendering(ScriptableRenderContext context, Camera camera)
@@ -47,8 +218,80 @@ namespace VisualPinball.Unity.Urp
 						&& universal.copyDepthMode != CopyDepthMode.AfterTransparents;
 					break;
 				}
+				if (renderer != null && EnqueuedRenderers.Add(renderer)) {
+					renderer.EnqueuePass(_computePass);
+					renderer.EnqueuePass(_resetPass);
+				}
 			}
 			Shader.SetGlobalFloat(SceneColorAvailable, available ? 1f : 0f);
+		}
+
+		private static bool EnsureComputeShader()
+		{
+			if (_shader != null && _cubeKernel >= 0) {
+				return true;
+			}
+			if (_shaderLoadAttempted) {
+				return false;
+			}
+			_shaderLoadAttempted = true;
+			_shader = Resources.Load<ComputeShader>(VpeInsertSkyAverage.ComputeShaderResourceName);
+			if (_shader == null) {
+				return false;
+			}
+			_cubeKernel = _shader.FindKernel(VpeInsertSkyAverage.CubeKernelName);
+			return _cubeKernel >= 0;
+		}
+
+		private static bool EnsureTexture()
+		{
+			if (_skyAverageTex == null) {
+				_skyAverageTex = VpeInsertSkyAverage.CreateSkyAverageTexture("VPE Insert Sky Average (URP)");
+				return _skyAverageTex != null;
+			}
+			if (_skyAverageTex.IsCreated()) {
+				return true;
+			}
+			if (_skyAverageTex.Create()) {
+				return true;
+			}
+			ReleaseTexture();
+			return false;
+		}
+
+		private static void ReleaseTexture()
+		{
+			if (_skyAverageTex == null) {
+				return;
+			}
+			Shader.SetGlobalFloat(VpeInsertSkyAverage.SkyAverageValidPropertyId, 0f);
+			_skyAverageTex.Release();
+			if (Application.isPlaying) {
+				Object.Destroy(_skyAverageTex);
+			} else {
+				Object.DestroyImmediate(_skyAverageTex);
+			}
+			_skyAverageTex = null;
+		}
+
+		private static void Dispose()
+		{
+			RenderPipelineManager.beginCameraRendering -= BeginCameraRendering;
+			RenderPipelineManager.activeRenderPipelineCreated -= OnRenderPipelineChanged;
+			RenderPipelineManager.activeRenderPipelineTypeChanged -= OnRenderPipelineChanged;
+#if UNITY_EDITOR
+			UnityEditor.EditorApplication.playModeStateChanged -= OnEditorPlayModeChanged;
+			UnityEditor.EditorApplication.quitting -= Dispose;
+			UnityEditor.AssemblyReloadEvents.beforeAssemblyReload -= Dispose;
+#else
+			Application.quitting -= Dispose;
+#endif
+			_registered = false;
+			ResetTransientState();
+			_shader = null;
+			_cubeKernel = -1;
+			_shaderLoadAttempted = false;
+			Shader.SetGlobalFloat(SceneColorAvailable, 0f);
 		}
 	}
 }
