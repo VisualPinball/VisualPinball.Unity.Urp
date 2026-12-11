@@ -46,23 +46,43 @@ namespace VisualPinball.Unity.Urp
 			light.color = color;
 		}
 
+		public void SetColor(Light light, Color color, ref object handle)
+		{
+			light.color = color;
+		}
+
 		public void SetShadow(Light light, bool enabled, bool isDynamic, float nearPlane = 0.01f)
 		{
 			// light.shadows = enabled ? LightShadows.Soft : LightShadows.None;
 			// light.shadowNearPlane = nearPlane;
 		}
+
 		public void SetRange(Light light, float range)
 		{
 			light.range = light.type is LightType.Point or LightType.Spot ? range * UrpPhysicalUnits.LightRangeMultiplier : range;
 		}
 
+		public void SetRange(Light light, float range, ref object handle)
+		{
+			SetRange(light, range);
+		}
+
 		public void SetIntensity(Light light, float intensityLumen)
 		{
+			if (intensityLumen <= 0f) {
+				light.intensity = 0f;
+				return;
+			}
 			// Match restored physical lights: convert flux to candela first,
 			// then apply the same reference exposure and Lambert conversion.
 			var solidAngle = light.type == LightType.Spot && light.enableSpotReflector
 				? LightUnitUtils.GetSolidAngleFromSpotLight(light.spotAngle) : LightUnitUtils.SphereSolidAngle;
-			light.intensity = LightUnitUtils.LumenToCandela(Mathf.Max(0f, intensityLumen), Mathf.Max(solidAngle, 1e-6f)) * UrpPhysicalUnits.LightScale;
+			light.intensity = LightUnitUtils.LumenToCandela(intensityLumen, Mathf.Max(solidAngle, 1e-6f)) * UrpPhysicalUnits.LightScale;
+		}
+
+		public void SetIntensity(Light light, float intensityLumen, ref object handle)
+		{
+			SetIntensity(light, intensityLumen);
 		}
 
 
