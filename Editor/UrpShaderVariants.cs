@@ -45,8 +45,8 @@ namespace VisualPinball.Unity.Urp
 		private static readonly string[][] Surfaces = {
 			new string[0],
 			new[] { "_ALPHATEST_ON" },
-			new[] { "_SURFACE_TYPE_TRANSPARENT" },
-			new[] { "_SURFACE_TYPE_TRANSPARENT", "_ALPHAPREMULTIPLY_ON" },
+			new[] { "_SURFACE_TYPE_TRANSPARENT", "_TRANSPARENT_RECEIVE_FOG" },
+			new[] { "_SURFACE_TYPE_TRANSPARENT", "_ALPHAPREMULTIPLY_ON", "_TRANSPARENT_RECEIVE_FOG" },
 		};
 
 		// Mask map states (ApplyMaskMap): none, mask, mask with occlusion.
