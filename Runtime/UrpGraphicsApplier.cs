@@ -131,11 +131,15 @@ namespace VisualPinball.Unity.Urp
 			if (RenderPipelineManager.currentPipeline is UrpPipeline urp && !string.IsNullOrEmpty(urp.activeUpscalerName)) {
 				text += $"; upscaler {urp.activeUpscalerName}";
 			}
+#if SURFACE_CACHE_SUPPORTED || UNITY_EDITOR
 			var gi = stack?.GetComponent<SurfaceCacheGIVolumeOverride>();
 			var giOn = hasActiveGi && HasSurfaceCacheRayTracingSupport() && gi != null && gi.enabled.value;
 			text += giOn
 				? $"; gi on ({SurfaceCacheBackendName()}, {gi.GetPresetQuality()})"
 				: "; gi off";
+#else
+			text += "; gi off";
+#endif
 			return text;
 		}
 
@@ -662,6 +666,7 @@ namespace VisualPinball.Unity.Urp
 				: ScreenSpaceReflectionVolumeSettings.RoughReflectionsQuality.BoxBlur);
 		}
 
+#if SURFACE_CACHE_SUPPORTED || UNITY_EDITOR
 		private static void ApplySurfaceCacheGi(VolumeProfile profile, bool enabled)
 		{
 			if (!profile.TryGet<SurfaceCacheGIVolumeOverride>(out var gi)) {
@@ -673,6 +678,7 @@ namespace VisualPinball.Unity.Urp
 			gi.active = true;
 			Force(gi, gi.enabled, enabled);
 		}
+#endif
 
 		private static void ApplyRendererFeatures(VpeGraphicsSettings settings)
 		{
@@ -791,7 +797,9 @@ namespace VisualPinball.Unity.Urp
 				}
 			}
 			ApplyReflectionQuality(profile, settings.ScreenSpaceReflections, (VpeReflectionQuality)Mathf.Clamp(settings.ReflectionQuality, 0, 2));
+#if SURFACE_CACHE_SUPPORTED || UNITY_EDITOR
 			ApplySurfaceCacheGi(profile, settings.ScreenSpaceGlobalIllumination && HasSurfaceCacheRayTracingSupport());
+#endif
 			// The camera stands still while the balls move, so the blur has to follow the objects' own motion.
 			var level = (VpeMotionBlur)settings.MotionBlur;
 			if (!profile.TryGet<MotionBlur>(out var motionBlur)) {
