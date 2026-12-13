@@ -30,7 +30,6 @@ Shader "Hidden/VPE/URP/Translucent"
 		[HideInInspector] _ZWrite("__zw", Float) = 1
 		[HideInInspector] _AlphaToMask("__alphaToMask", Float) = 0
 		[HideInInspector] _AddPrecomputedVelocity("_AddPrecomputedVelocity", Float) = 0
-		[HideInInspector] _XRMotionVectorsPass("_XRMotionVectorsPass", Float) = 1
 	}
 
 	SubShader
@@ -176,10 +175,11 @@ Shader "Hidden/VPE/URP/Translucent"
 			ENDHLSL
 		}
 
+		// A UsePass reference to XRMotionVectors makes this entire shader unsupported
+		// in standalone players where URP strips the XR pass from Lit.
 		UsePass "Universal Render Pipeline/Lit/ShadowCaster"
 		UsePass "Universal Render Pipeline/Lit/DepthOnly"
 		UsePass "Universal Render Pipeline/Lit/DepthNormals"
 		UsePass "Universal Render Pipeline/Lit/MotionVectors"
-		UsePass "Universal Render Pipeline/Lit/XRMotionVectors"
 	}
 }
