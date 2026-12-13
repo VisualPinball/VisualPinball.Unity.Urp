@@ -21,7 +21,7 @@ namespace VisualPinball.Unity.Urp
 	{
 		private static readonly int SceneColorAvailable = Shader.PropertyToID("_VpeInsertSceneColorAvailable");
 		private static readonly int TransmissionLights = Shader.PropertyToID("_VpeTransmissionLights");
-		private static readonly int MaskedLights = Shader.PropertyToID("_VpeMaskedLights");
+		private static readonly int ExcludedLayers = Shader.PropertyToID("_VpeExcludedLayers");
 		private static readonly HashSet<ScriptableRenderer> EnqueuedRenderers = new();
 
 		private static ComputeSkyAveragePass _computePass;
@@ -36,7 +36,7 @@ namespace VisualPinball.Unity.Urp
 		{
 			public int AdditionalLightCount;
 			public bool HasMaskedLights;
-			public readonly Vector4[] Masked = new Vector4[(UnityEngine.Rendering.Universal.UniversalRenderPipeline.maxVisibleAdditionalLights + 3) / 4];
+			public readonly Vector4[] Exclusions = new Vector4[(UnityEngine.Rendering.Universal.UniversalRenderPipeline.maxVisibleAdditionalLights + 3) / 4];
 			public bool Valid;
 			public ComputeShader Shader;
 			public int Kernel;
@@ -90,14 +90,15 @@ namespace VisualPinball.Unity.Urp
 				passData.AdditionalLightCount = lights.additionalLightsCount;
 				passData.HasMaskedLights = false;
 				if (frameData.Get<UniversalRenderingData>().renderingMode == RenderingMode.Forward) {
-					// Only Forward's per-object list carries GameObject layer exclusions. Mark
-					// restricted lights in the same order as URP's additional-light buffer.
+					// Match URP's additional-light order. Layers the camera cannot see
+					// cannot contain the sampled surface, so ignore those restrictions.
+					var visibleLayers = camera.cullingMask;
 					for (var i = 0; i < lights.additionalLightsCount; i++) {
 						var index = lights.mainLightIndex >= 0 && i >= lights.mainLightIndex ? i + 1 : i;
 						var light = lights.visibleLights[index].light;
-						var masked = light && light.cullingMask != ~0;
-						passData.Masked[i / 4][i % 4] = masked ? 1f : 0f;
-						passData.HasMaskedLights |= masked;
+						var excluded = light ? visibleLayers & ~light.cullingMask : 0;
+						passData.Exclusions[i / 4][i % 4] = System.BitConverter.Int32BitsToSingle(excluded);
+						passData.HasMaskedLights |= excluded != 0;
 					}
 				}
 				passData.Valid = valid;
@@ -111,7 +112,7 @@ namespace VisualPinball.Unity.Urp
 					var cmd = ctx.cmd;
 					cmd.SetGlobalVector(TransmissionLights, new Vector4(data.AdditionalLightCount, data.HasMaskedLights ? 1f : 0f, 0f, 0f));
 					if (data.HasMaskedLights) {
-						cmd.SetGlobalVectorArray(MaskedLights, data.Masked);
+						cmd.SetGlobalVectorArray(ExcludedLayers, data.Exclusions);
 					}
 					if (!data.Valid || data.Target == null) {
 						cmd.SetGlobalFloat(VpeInsertSkyAverage.SkyAverageValidPropertyId, 0f);

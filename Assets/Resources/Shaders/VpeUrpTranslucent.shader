@@ -82,15 +82,11 @@ Shader "Hidden/VPE/URP/Translucent"
 		TEXTURE2D(_ThicknessMap);
 		SAMPLER(sampler_ThicknessMap);
 		float4 _VpeTransmissionLights; // x: additional light count, y: any Forward culling masks
-		float4 _VpeMaskedLights[(MAX_VISIBLE_LIGHTS + 3) / 4];
+		float4 _VpeExcludedLayers[(MAX_VISIBLE_LIGHTS + 3) / 4];
 
-		bool AffectsPlastic(uint index)
+		uint ExcludedLayers(uint index)
 		{
-			// For a restricted lamp only, defer to Unity's GameObject layer filtering.
-			if (_VpeMaskedLights[index / 4][index % 4] == 0) return true;
-			for (int i = 0; i < GetAdditionalLightsCount(); i++)
-				if (GetPerObjectLightIndex(i) == (int)index) return true;
-			return false;
+			return asuint(_VpeExcludedLayers[index / 4][index % 4]);
 		}
 
 		float3 TransmittedLight(float3 positionWS, half3 normalWS, float4 positionCS, float2 uv)
@@ -103,6 +99,14 @@ Shader "Hidden/VPE/URP/Translucent"
 		#endif
 			normalWS = normalize(normalWS);
 			uint layers = GetMeshRenderingLayer();
+			// URP does not expose the GameObject layer in a shader. Every light
+			// selected for this object rules out the layers its mask excludes.
+			// This admits all lamps sharing an allowed mask, even beyond the list.
+			uint possibleLayers = ~0u;
+			[branch] if (_VpeTransmissionLights.y != 0) {
+				for (int i = 0; i < GetAdditionalLightsCount(); i++)
+					possibleLayers &= ~ExcludedLayers(GetPerObjectLightIndex(i));
+			}
 			// Clustered URP supplies per-pixel indices. Otherwise use URP's full buffer:
 			// a lamp directly under a long plastic can miss the per-object shortlist.
 			uint count = min((uint)_VpeTransmissionLights.x, (uint)MAX_VISIBLE_LIGHTS);
@@ -113,7 +117,7 @@ Shader "Hidden/VPE/URP/Translucent"
 				if (position.w == 0 || dot(toLamp, normalWS) >= 0 ||
 					dot(toLamp, toLamp) * _AdditionalLightsAttenuation[lightIndex].x >= 1) continue;
 				[branch] if (_VpeTransmissionLights.y != 0) {
-					if (!AffectsPlastic(lightIndex)) continue;
+					if ((possibleLayers & ExcludedLayers(lightIndex)) != 0) continue;
 				}
 
 				Light lamp = GetAdditionalPerObjectLight(lightIndex, positionWS);
