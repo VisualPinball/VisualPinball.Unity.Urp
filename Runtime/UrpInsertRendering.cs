@@ -12,7 +12,7 @@ using Object = UnityEngine.Object;
 namespace VisualPinball.Unity.Urp
 {
 	/// <summary>
-	/// Configures URP insert rendering per camera: enables cover refraction only when the camera supplies both
+	/// Shares the camera's visible light count with translucent plastics, enables insert cover refraction only when the camera supplies both
 	/// scene buffers, and enqueues lightweight RenderGraph passes that hoist the 5-tap mip-6 sky average from
 	/// <c>InsertOptics.hlsl</c> into a 1x1 <c>R32_SFloat</c> texture (<c>_VpeSkyAverageTex</c>) after all
 	/// <c>beginCameraRendering</c> callbacks and per-camera shader setup have completed.
@@ -20,6 +20,7 @@ namespace VisualPinball.Unity.Urp
 	public static class UrpInsertRendering
 	{
 		private static readonly int SceneColorAvailable = Shader.PropertyToID("_VpeInsertSceneColorAvailable");
+		private static readonly int LampCount = Shader.PropertyToID("_VpeAdditionalLightCount");
 		private static readonly HashSet<ScriptableRenderer> EnqueuedRenderers = new();
 
 		private static ComputeSkyAveragePass _computePass;
@@ -32,6 +33,7 @@ namespace VisualPinball.Unity.Urp
 
 		private sealed class ComputePassData
 		{
+			public int AdditionalLightCount;
 			public bool Valid;
 			public ComputeShader Shader;
 			public int Kernel;
@@ -79,6 +81,9 @@ namespace VisualPinball.Unity.Urp
 				using var builder = renderGraph.AddUnsafePass<ComputePassData>("VPE Insert Sky Average", out var passData);
 				builder.AllowGlobalStateModification(true);
 				builder.AllowPassCulling(false);
+				// URP uploads all visible additional lights, but _AdditionalLightsCount.x only
+				// holds the forward per-object limit. Wide plastics can span more lamps than that.
+				passData.AdditionalLightCount = frameData.Get<UniversalLightData>().additionalLightsCount;
 				passData.Valid = valid;
 				passData.Shader = _shader;
 				passData.Kernel = _cubeKernel;
@@ -88,6 +93,7 @@ namespace VisualPinball.Unity.Urp
 
 				builder.SetRenderFunc(static (ComputePassData data, UnsafeGraphContext ctx) => {
 					var cmd = ctx.cmd;
+					cmd.SetGlobalFloat(LampCount, data.AdditionalLightCount);
 					if (!data.Valid || data.Target == null) {
 						cmd.SetGlobalFloat(VpeInsertSkyAverage.SkyAverageValidPropertyId, 0f);
 						cmd.SetGlobalFloat(VpeInsertSkyAverage.SkyAveragePropertyId, 0f);
@@ -126,6 +132,7 @@ namespace VisualPinball.Unity.Urp
 				builder.AllowGlobalStateModification(true);
 				builder.AllowPassCulling(false);
 				builder.SetRenderFunc(static (ResetPassData _, UnsafeGraphContext ctx) => {
+					ctx.cmd.SetGlobalFloat(LampCount, 0f);
 					ctx.cmd.SetGlobalFloat(VpeInsertSkyAverage.SkyAverageValidPropertyId, 0f);
 				});
 			}

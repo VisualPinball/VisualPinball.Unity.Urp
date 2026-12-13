@@ -35,6 +35,7 @@ namespace VisualPinball.Unity.Urp
 	{
 		private static Shader _litShader;
 		private static Shader LitShader => _litShader ? _litShader : (_litShader = Shader.Find("Universal Render Pipeline/Lit"));
+		private static Shader _translucentShader;
 		private static Material _insertHybridTemplate;
 		private static Material _insertCoverTemplate;
 		private static Material InsertHybridTemplate => _insertHybridTemplate ? _insertHybridTemplate
@@ -283,6 +284,23 @@ namespace VisualPinball.Unity.Urp
 
 		#endregion
 
+		private static Shader SelectLitShader(VpeLitProfile lit, UrpProjectedMapping.Mode projection)
+		{
+			if (projection != UrpProjectedMapping.Mode.None) {
+				return UrpProjectedMapping.Shader ? UrpProjectedMapping.Shader : LitShader;
+			}
+
+			// A printed plastic can transmit light through its opaque or cutout face.
+			// Blended covers and lenses already let the geometry behind them show through.
+			if (!lit.HasTransmission || lit.SurfaceType == VpeSurfaceTypes.Transparent || lit.Hdrp?.TransmissionMask == 0f) {
+				return LitShader;
+			}
+			if (!_translucentShader) {
+				_translucentShader = Resources.Load<Shader>("Shaders/VpeUrpTranslucent");
+			}
+			return _translucentShader && _translucentShader.isSupported ? _translucentShader : LitShader;
+		}
+
 		private static Material BuildLit(string name, VpeLitProfile lit, IVpeTextureProvider textures, Material imported)
 		{
 			if (lit == null || !LitShader) {
@@ -290,7 +308,7 @@ namespace VisualPinball.Unity.Urp
 			}
 
 			var projection = UrpProjectedMapping.Of(lit);
-			var shader = projection != UrpProjectedMapping.Mode.None && UrpProjectedMapping.Shader ? UrpProjectedMapping.Shader : LitShader;
+			var shader = SelectLitShader(lit, projection);
 			var material = new Material(shader) { name = name, enableInstancing = true };
 
 			// --- base color + map ---
@@ -300,7 +318,9 @@ namespace VisualPinball.Unity.Urp
 				material.SetTexture(BaseMapId, baseTex);
 				ApplyScaleOffset(material, BaseMapId, lit.BaseColor.Texture);
 			}
-			if (shader != LitShader) {
+			if (shader == _translucentShader) {
+				ApplyTransmission(material, lit, textures);
+			} else if (shader != LitShader) {
 				// Every map follows the base map's tiling, also when there is no base map.
 				UrpProjectedMapping.Apply(material, projection, lit);
 			}
@@ -310,7 +330,7 @@ namespace VisualPinball.Unity.Urp
 			// metallic (Lit.hlsl, ConvertSurfaceDataToBSDFData). URP can't separate the two: a metallic
 			// translucent plastic would lose its diffuse color and, when transparent, turn nearly opaque
 			// through URP's reflectivity-raised alpha. Treat those materials as dielectrics.
-			var dielectric = IsDiffuseDielectric(lit);
+			var dielectric = shader == _translucentShader || IsDiffuseDielectric(lit);
 			material.SetFloat(MetallicId, dielectric ? 0f : lit.Metallic);
 			material.SetFloat(SmoothnessId, lit.Smoothness);
 
@@ -361,6 +381,19 @@ namespace VisualPinball.Unity.Urp
 			material.doubleSidedGI = lit.DoubleSidedGi;
 
 			return material;
+		}
+
+		private static void ApplyTransmission(Material material, VpeLitProfile lit, IVpeTextureProvider textures)
+		{
+			var map = ResolveTexture(lit.ThicknessMap, textures, null, null);
+			if (map) {
+				material.SetTexture("_ThicknessMap", map);
+			}
+			var range = map ? lit.ThicknessRemap : new Vector2(lit.Thickness, lit.Thickness);
+			var mask = lit.Hdrp?.TransmissionMask ?? -1f;
+			// The metallic workflow leaves Lit's specular slot free. Keep its UnityPerMaterial
+			// layout so the forward pass can share URP's depth, shadow and motion passes.
+			material.SetVector("_SpecColor", new Vector4(range.x, range.y, mask < 0f ? 1f : mask, 0f));
 		}
 
 		// HDRP material types (_MaterialID): 0 = subsurface scattering, 5 = translucent. Without an explicit
