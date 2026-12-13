@@ -62,6 +62,13 @@ Shader "Hidden/VPE/URP/Translucent"
 		#pragma multi_compile_fragment _ _LIGHT_COOKIES
 		#pragma multi_compile _ _EXPOSURE
 		#pragma multi_compile_fragment _ _DBUFFER_MRT1 _DBUFFER_MRT2 _DBUFFER_MRT3
+		#pragma multi_compile _ LIGHTMAP_SHADOW_MIXING
+		#pragma multi_compile _ SHADOWS_SHADOWMASK
+		#pragma multi_compile _ DIRLIGHTMAP_COMBINED
+		#pragma multi_compile _ LIGHTMAP_ON
+		#pragma multi_compile _ DYNAMICLIGHTMAP_ON
+		#pragma multi_compile_fragment _ LIGHTMAP_BICUBIC_SAMPLING
+		#pragma multi_compile _ USE_LEGACY_LIGHTMAPS
 		#pragma multi_compile _ LOD_FADE_CROSSFADE
 		#pragma multi_compile_instancing
 		#pragma instancing_options renderinglayer
@@ -74,7 +81,17 @@ Shader "Hidden/VPE/URP/Translucent"
 
 		TEXTURE2D(_ThicknessMap);
 		SAMPLER(sampler_ThicknessMap);
-		float _VpeAdditionalLightCount;
+		float4 _VpeTransmissionLights; // x: additional light count, y: any Forward culling masks
+		float4 _VpeMaskedLights[(MAX_VISIBLE_LIGHTS + 3) / 4];
+
+		bool AffectsPlastic(uint index)
+		{
+			// For a restricted lamp only, defer to Unity's GameObject layer filtering.
+			if (_VpeMaskedLights[index / 4][index % 4] == 0) return true;
+			for (int i = 0; i < GetAdditionalLightsCount(); i++)
+				if (GetPerObjectLightIndex(i) == (int)index) return true;
+			return false;
+		}
 
 		float3 TransmittedLight(float3 positionWS, half3 normalWS, float4 positionCS, float2 uv)
 		{
@@ -88,13 +105,16 @@ Shader "Hidden/VPE/URP/Translucent"
 			uint layers = GetMeshRenderingLayer();
 			// Clustered URP supplies per-pixel indices. Otherwise use URP's full buffer:
 			// a lamp directly under a long plastic can miss the per-object shortlist.
-			uint count = min((uint)_VpeAdditionalLightCount, (uint)MAX_VISIBLE_LIGHTS);
+			uint count = min((uint)_VpeTransmissionLights.x, (uint)MAX_VISIBLE_LIGHTS);
 			LIGHT_LOOP_BEGIN(count)
 				float4 position = _AdditionalLightsPosition[lightIndex];
 				float3 toLamp = position.xyz - positionWS;
 				// Reject directional, front-facing and out-of-range lights before shadow sampling.
 				if (position.w == 0 || dot(toLamp, normalWS) >= 0 ||
 					dot(toLamp, toLamp) * _AdditionalLightsAttenuation[lightIndex].x >= 1) continue;
+				[branch] if (_VpeTransmissionLights.y != 0) {
+					if (!AffectsPlastic(lightIndex)) continue;
+				}
 
 				Light lamp = GetAdditionalPerObjectLight(lightIndex, positionWS);
 				if (!IsMatchingLightLayer(lamp, layers)) continue;
@@ -115,6 +135,7 @@ Shader "Hidden/VPE/URP/Translucent"
 		// position and geometric normal here so scratches don't steer transmitted light.
 		#define InitializeStandardLitSurfaceData(uv0, surface) \
 			InitializeStandardLitSurfaceData(uv0, surface); \
+			surface.metallic = 0; \
 			surface.emission += surface.albedo * TransmittedLight(input.positionWS, input.normalWS, input.positionCS, uv0)
 		ENDHLSL
 
@@ -127,6 +148,7 @@ Shader "Hidden/VPE/URP/Translucent"
 			#pragma target 3.5
 			#pragma vertex LitPassVertex
 			#pragma fragment LitPassFragment
+			#pragma multi_compile _ _ADDITIONAL_LIGHTS_VERTEX
 			#pragma multi_compile_fragment _ _ADDITIONAL_LIGHTS
 			#pragma multi_compile_fragment _ _VOLUMETRIC_FOG
 			#pragma multi_compile_fragment _FOG_ANALYTIC _FOG_VOLUMETRIC

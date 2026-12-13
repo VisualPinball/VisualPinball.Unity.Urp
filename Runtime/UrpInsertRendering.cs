@@ -20,7 +20,8 @@ namespace VisualPinball.Unity.Urp
 	public static class UrpInsertRendering
 	{
 		private static readonly int SceneColorAvailable = Shader.PropertyToID("_VpeInsertSceneColorAvailable");
-		private static readonly int LampCount = Shader.PropertyToID("_VpeAdditionalLightCount");
+		private static readonly int TransmissionLights = Shader.PropertyToID("_VpeTransmissionLights");
+		private static readonly int MaskedLights = Shader.PropertyToID("_VpeMaskedLights");
 		private static readonly HashSet<ScriptableRenderer> EnqueuedRenderers = new();
 
 		private static ComputeSkyAveragePass _computePass;
@@ -34,6 +35,8 @@ namespace VisualPinball.Unity.Urp
 		private sealed class ComputePassData
 		{
 			public int AdditionalLightCount;
+			public bool HasMaskedLights;
+			public readonly Vector4[] Masked = new Vector4[(UnityEngine.Rendering.Universal.UniversalRenderPipeline.maxVisibleAdditionalLights + 3) / 4];
 			public bool Valid;
 			public ComputeShader Shader;
 			public int Kernel;
@@ -83,7 +86,20 @@ namespace VisualPinball.Unity.Urp
 				builder.AllowPassCulling(false);
 				// URP uploads all visible additional lights, but _AdditionalLightsCount.x only
 				// holds the forward per-object limit. Wide plastics can span more lamps than that.
-				passData.AdditionalLightCount = frameData.Get<UniversalLightData>().additionalLightsCount;
+				var lights = frameData.Get<UniversalLightData>();
+				passData.AdditionalLightCount = lights.additionalLightsCount;
+				passData.HasMaskedLights = false;
+				if (frameData.Get<UniversalRenderingData>().renderingMode == RenderingMode.Forward) {
+					// Only Forward's per-object list carries GameObject layer exclusions. Mark
+					// restricted lights in the same order as URP's additional-light buffer.
+					for (var i = 0; i < lights.additionalLightsCount; i++) {
+						var index = lights.mainLightIndex >= 0 && i >= lights.mainLightIndex ? i + 1 : i;
+						var light = lights.visibleLights[index].light;
+						var masked = light && light.cullingMask != ~0;
+						passData.Masked[i / 4][i % 4] = masked ? 1f : 0f;
+						passData.HasMaskedLights |= masked;
+					}
+				}
 				passData.Valid = valid;
 				passData.Shader = _shader;
 				passData.Kernel = _cubeKernel;
@@ -93,7 +109,10 @@ namespace VisualPinball.Unity.Urp
 
 				builder.SetRenderFunc(static (ComputePassData data, UnsafeGraphContext ctx) => {
 					var cmd = ctx.cmd;
-					cmd.SetGlobalFloat(LampCount, data.AdditionalLightCount);
+					cmd.SetGlobalVector(TransmissionLights, new Vector4(data.AdditionalLightCount, data.HasMaskedLights ? 1f : 0f, 0f, 0f));
+					if (data.HasMaskedLights) {
+						cmd.SetGlobalVectorArray(MaskedLights, data.Masked);
+					}
 					if (!data.Valid || data.Target == null) {
 						cmd.SetGlobalFloat(VpeInsertSkyAverage.SkyAverageValidPropertyId, 0f);
 						cmd.SetGlobalFloat(VpeInsertSkyAverage.SkyAveragePropertyId, 0f);
@@ -132,7 +151,7 @@ namespace VisualPinball.Unity.Urp
 				builder.AllowGlobalStateModification(true);
 				builder.AllowPassCulling(false);
 				builder.SetRenderFunc(static (ResetPassData _, UnsafeGraphContext ctx) => {
-					ctx.cmd.SetGlobalFloat(LampCount, 0f);
+					ctx.cmd.SetGlobalVector(TransmissionLights, Vector4.zero);
 					ctx.cmd.SetGlobalFloat(VpeInsertSkyAverage.SkyAverageValidPropertyId, 0f);
 				});
 			}
