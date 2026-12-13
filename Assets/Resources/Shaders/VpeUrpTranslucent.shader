@@ -88,7 +88,7 @@ Shader "Hidden/VPE/URP/Translucent"
 			return asuint(_VpeExcludedLayers[index / 4][index % 4]);
 		}
 
-		float3 TransmittedLight(float3 positionWS, half3 normalWS, float4 positionCS, float2 uv)
+		float3 TransmittedLight(float3 positionWS, half3 normalWS, float4 positionCS, float2 uv, half4 shadowMask)
 		{
 			float3 irradiance = 0;
 		#if USE_CLUSTER_LIGHT_LOOP
@@ -122,7 +122,7 @@ Shader "Hidden/VPE/URP/Translucent"
 				Light lamp = GetAdditionalPerObjectLight(lightIndex, positionWS);
 				if (!IsMatchingLightLayer(lamp, layers)) continue;
 				half shadow = AdditionalLightShadow(lightIndex, positionWS, lamp.direction,
-					half4(1, 1, 1, 1), _AdditionalLightsOcclusionProbes[lightIndex], true);
+					shadowMask, _AdditionalLightsOcclusionProbes[lightIndex], true);
 				half3 color = lamp.color * SampleAdditionalLightCookie(lightIndex, positionWS);
 				half back = saturate(-dot(normalWS, lamp.direction));
 				irradiance += color * (lamp.distanceAttenuation * shadow * back);
@@ -139,7 +139,8 @@ Shader "Hidden/VPE/URP/Translucent"
 		#define InitializeStandardLitSurfaceData(uv0, surface) \
 			InitializeStandardLitSurfaceData(uv0, surface); \
 			surface.metallic = 0; \
-			surface.emission += surface.albedo * TransmittedLight(input.positionWS, input.normalWS, input.positionCS, uv0)
+			half4 receiverMask = SAMPLE_SHADOWMASK(input.staticLightmapUV); \
+			surface.emission += surface.albedo * TransmittedLight(input.positionWS, input.normalWS, input.positionCS, uv0, receiverMask)
 		ENDHLSL
 
 		Pass
