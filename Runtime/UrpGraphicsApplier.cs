@@ -816,7 +816,7 @@ namespace VisualPinball.Unity.Urp
 				RestoreSavedShadowPipeline();
 			} else {
 				CaptureShadowBounds();
-				ApplyShadowPipeline(pipeline, Camera.main);
+				ApplyShadowPipeline(pipeline, VpeGraphics.TargetCamera);
 				// Fit per shadow-rendering camera before URP creates camera/shadow data so XR and spectator views never conflict.
 				RenderPipelineManager.beginCameraRendering += FitShadowsForCamera;
 				SceneManager.sceneLoaded += OnShadowSceneLoaded;
@@ -1405,7 +1405,7 @@ namespace VisualPinball.Unity.Urp
 			}
 			var ssrEnabled = !_vr && settings.ScreenSpaceReflections && HasBuildResourcesAndVariants(VpeEffect.ScreenSpaceReflections);
 			var aoEnabled = settings.AmbientOcclusion && HasBuildResourcesAndVariants(VpeEffect.AmbientOcclusion);
-			var giEnabled = settings.ScreenSpaceGlobalIllumination && HasSurfaceCacheRayTracingSupport()
+			var giEnabled = !_vr && settings.ScreenSpaceGlobalIllumination && HasSurfaceCacheRayTracingSupport()
 				&& HasBuildResourcesAndVariants(VpeEffect.ScreenSpaceGlobalIllumination);
 			foreach (var renderer in pipeline.rendererDataList) {
 				if (renderer == null) {
@@ -1593,7 +1593,7 @@ namespace VisualPinball.Unity.Urp
 			if (_vrVolume == null) {
 				var go = new GameObject("VPE VR Volume") { hideFlags = HideFlags.HideAndDontSave };
 				if (Application.isPlaying) {
-					Object.DontDestroyOnLoad(go);
+					UnityEngine.Object.DontDestroyOnLoad(go);
 				}
 				_vrVolume = go.AddComponent<Volume>();
 				_vrVolume.isGlobal = true;
@@ -1624,11 +1624,11 @@ namespace VisualPinball.Unity.Urp
 				var profile = _vrVolume.sharedProfile;
 				var go = _vrVolume.gameObject;
 				if (Application.isPlaying) {
-					Object.Destroy(go);
-					Object.Destroy(profile);
+					UnityEngine.Object.Destroy(go);
+					UnityEngine.Object.Destroy(profile);
 				} else {
-					Object.DestroyImmediate(go);
-					Object.DestroyImmediate(profile);
+					UnityEngine.Object.DestroyImmediate(go);
+					UnityEngine.Object.DestroyImmediate(profile);
 				}
 			}
 			_vrVolume = null;
