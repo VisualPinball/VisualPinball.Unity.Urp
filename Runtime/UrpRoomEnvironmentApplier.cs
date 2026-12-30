@@ -27,8 +27,9 @@ namespace VisualPinball.Unity.Urp
 {
 	/// <summary>
 	/// Sets up a room's environment under URP: a skybox of the room's sky, the ambient light computed from it,
-	/// the sky as the default reflection, and the room's fog. Keeps what it replaces in the render settings and
-	/// puts it back.
+	/// the sky as the default reflection, and the room's fog. With a backdrop, the skybox shows that one, and the
+	/// ambient light is computed from the sky apart from it, as Unity only does it from the skybox. Keeps what it replaces in
+	/// the render settings and puts it back.
 	/// </summary>
 	public sealed class UrpRoomEnvironmentApplier : IVpeRoomEnvironmentApplier, IVpeRoomLightmapAdapter
 	{
@@ -49,6 +50,7 @@ namespace VisualPinball.Unity.Urp
 		private RenderTexture _reflection;
 		private Texture _reflectionSource;
 		private float _reflectionYaw;
+		private readonly VpeCubemapAmbient _ambient = new();
 
 		/// <summary>Whether a room's environment is in place, which then decides the sky alone.</summary>
 		internal static bool IsActive => _instance != null && _instance._applied;
@@ -89,7 +91,13 @@ namespace VisualPinball.Unity.Urp
 			var cube = sky.Cubemap != null && sky.Cubemap.dimension == TextureDimension.Cube;
 			RenderTexture made = null;
 			var reflection = cube ? PrepareReflection(sky.Cubemap, sky.Rotation, out made) : null;
+			var ambient = default(SphericalHarmonicsL2);
+			bool hasBackdrop;
 			try {
+				hasBackdrop = sky.Backdrop != null && cube && _ambient.TryCompute(sky.Cubemap, sky.Rotation, scale * AmbientIntensity(), out ambient);
+				if (sky.Backdrop != null && !hasBackdrop) {
+					Debug.LogWarning("[VPE] The room's light can't be computed apart from what is seen: its sky shows instead of its backdrop.");
+				}
 				if (_skybox == null) {
 					_skybox = CreateSkybox();
 				}
@@ -103,14 +111,20 @@ namespace VisualPinball.Unity.Urp
 				_applied = true;
 			}
 			if (_skybox != null) {
-				_skybox.SetTexture(TexId, sky.Cubemap);
+				_skybox.SetTexture(TexId, hasBackdrop ? sky.Backdrop : sky.Cubemap);
 				// the shader declares its exposure as a gamma value and gets it linear in a linear project
-				_skybox.SetFloat(ExposureId, Mathf.LinearToGammaSpace(scale));
+				_skybox.SetFloat(ExposureId, Mathf.LinearToGammaSpace(hasBackdrop ? SkyScale(sky.ExposureEv + sky.BackdropExposureEv) : scale));
 				// the skybox shader turns the other way round than a transform turns
-				_skybox.SetFloat(RotationId, Mathf.Repeat(-sky.Rotation, 360f));
+				_skybox.SetFloat(RotationId, Mathf.Repeat(-(hasBackdrop ? sky.Rotation + sky.BackdropRotation : sky.Rotation), 360f));
 				RenderSettings.skybox = _skybox;
 			}
-			RenderSettings.ambientMode = AmbientMode.Skybox;
+			if (hasBackdrop) {
+				RenderSettings.ambientMode = AmbientMode.Custom;
+				RenderSettings.ambientProbe = ambient;
+			} else {
+				RenderSettings.ambientMode = AmbientMode.Skybox;
+				_ambient.Release();
+			}
 			// the skybox-derived reflection doesn't reach the materials at runtime, so the cubemap is set directly
 			if (cube) {
 				RenderSettings.defaultReflectionMode = DefaultReflectionMode.Custom;
@@ -132,8 +146,14 @@ namespace VisualPinball.Unity.Urp
 					RenderSettings.fogEndDistance = fog.End;
 				}
 			}
-			UrpEnvironmentApplier.RefreshAmbient();
+			if (!hasBackdrop) {
+				UrpEnvironmentApplier.RefreshAmbient();
+			}
 		}
+
+		// Unity scales the ambient light it computes from the skybox by the scene's ambient intensity, a gamma value,
+		// but takes a custom probe as it is
+		private static float AmbientIntensity() => Mathf.GammaToLinearSpace(RenderSettings.ambientIntensity);
 
 		public void Restore()
 		{
@@ -144,6 +164,7 @@ namespace VisualPinball.Unity.Urp
 			_saved.Restore();
 			_saved = default;
 			ReleaseReflection();
+			_ambient.Release();
 			if (_skybox != null) {
 				if (Application.isPlaying) {
 					Object.Destroy(_skybox);
