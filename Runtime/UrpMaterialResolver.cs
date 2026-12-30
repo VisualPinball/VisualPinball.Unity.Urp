@@ -438,7 +438,7 @@ namespace VisualPinball.Unity.Urp
 
 		// Unlit surfaces (neon signs, screens, painted backdrops): their colour as authored, like HDRP's unlit,
 		// which isn't exposed either.
-		private static Material BuildUnlit(string name, VpeUnlitProfile unlit, IVpeTextureProvider textures, Material imported)
+		internal static Material BuildUnlit(string name, VpeUnlitProfile unlit, IVpeTextureProvider textures, Material imported)
 		{
 			if (unlit == null || !UnlitTemplate) {
 				return null;
