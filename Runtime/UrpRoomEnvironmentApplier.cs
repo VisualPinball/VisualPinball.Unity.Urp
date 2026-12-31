@@ -66,6 +66,8 @@ namespace VisualPinball.Unity.Urp
 			_instance?.Restore();
 			_instance = new UrpRoomEnvironmentApplier();
 			VpeRoomEnvironment.Register(_instance);
+			VpeRoomEnvironment.RoomPlaced -= UrpGraphicsApplier.RoomPlaced;
+			VpeRoomEnvironment.RoomPlaced += UrpGraphicsApplier.RoomPlaced;
 #if UNITY_EDITOR
 			UnityEditor.EditorApplication.playModeStateChanged -= OnEditorPlayModeChanged;
 			UnityEditor.EditorApplication.playModeStateChanged += OnEditorPlayModeChanged;
@@ -134,7 +136,6 @@ namespace VisualPinball.Unity.Urp
 				RenderSettings.ambientProbe = ambient;
 			} else if (cube) {
 				RenderSettings.ambientMode = AmbientMode.Skybox;
-				_ambient.Release();
 			}
 			// the skybox-derived reflection doesn't reach the materials at runtime, so the cubemap is set directly
 			if (cube) {
@@ -158,6 +159,17 @@ namespace VisualPinball.Unity.Urp
 				}
 			}
 			if (cube && !hasBackdrop) {
+				UpdateAmbient(sky, scale, frame.Fading);
+			}
+		}
+
+		// Unity takes milliseconds to compute the ambient light from the skybox, and some frames until it's there. While the
+		// sky fades, it's the cubemap's as computed here, which only gets scaled; Unity's again when the fade is over.
+		private void UpdateAmbient(in VpeRoomSky sky, float scale, bool fading)
+		{
+			if (fading && _ambient.TryCompute(sky.Cubemap, sky.Rotation, scale * AmbientIntensity(), out var ambient)) {
+				RenderSettings.ambientProbe = ambient;
+			} else {
 				UrpEnvironmentApplier.RefreshAmbient();
 			}
 		}
