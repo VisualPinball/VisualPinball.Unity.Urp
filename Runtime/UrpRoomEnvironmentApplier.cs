@@ -34,7 +34,9 @@ namespace VisualPinball.Unity.Urp
 	public sealed class UrpRoomEnvironmentApplier : IVpeRoomEnvironmentApplier, IVpeRoomLightmapAdapter
 	{
 		private const string LightmapScaleShader = "Shaders/VpeUrpLightmapScale";
+		private const string SkyboxTemplate = "Materials/VpeUrpRoomSkyTemplate";
 		private static readonly int ScaleId = Shader.PropertyToID("_Scale");
+		private static readonly int LodId = Shader.PropertyToID("_Lod");
 		private static Material _lightmapScale;
 		private const string SkyboxShader = "Skybox/Cubemap";
 		private static readonly int TexId = Shader.PropertyToID("_Tex");
@@ -43,8 +45,11 @@ namespace VisualPinball.Unity.Urp
 
 		private static UrpRoomEnvironmentApplier _instance;
 
-		private RenderSettingsState _saved;
+		private SkyState _savedSky;
+		private FogState _savedFog;
 		private bool _applied;
+		// whether the sky is the room's: a room without one leaves the scene's and its environment intensity alone
+		private bool _skyTaken;
 		private Material _skybox;
 		// the sky's cubemap turned with the room, as URP samples the default reflection in world space
 		private RenderTexture _reflection;
@@ -52,8 +57,8 @@ namespace VisualPinball.Unity.Urp
 		private float _reflectionYaw;
 		private readonly VpeCubemapAmbient _ambient = new();
 
-		/// <summary>Whether a room's environment is in place, which then decides the sky alone.</summary>
-		internal static bool IsActive => _instance != null && _instance._applied;
+		/// <summary>Whether a room's sky is in place, which then decides the sky alone.</summary>
+		internal static bool IsActive => _instance != null && _instance._skyTaken;
 
 		[RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
 		private static void Register()
@@ -98,7 +103,7 @@ namespace VisualPinball.Unity.Urp
 				if (sky.Backdrop != null && !hasBackdrop) {
 					Debug.LogWarning("[VPE] The room's light can't be computed apart from what is seen: its sky shows instead of its backdrop.");
 				}
-				if (_skybox == null) {
+				if (cube && _skybox == null) {
 					_skybox = CreateSkybox();
 				}
 			} catch {
@@ -107,10 +112,16 @@ namespace VisualPinball.Unity.Urp
 			}
 
 			if (!_applied) {
-				_saved = RenderSettingsState.Capture();
+				_savedFog = FogState.Capture();
 				_applied = true;
 			}
-			if (_skybox != null) {
+			if (cube && !_skyTaken) {
+				_savedSky = SkyState.Capture();
+				_skyTaken = true;
+			}
+			if (!cube) {
+				ReleaseSky();
+			} else if (_skybox != null) {
 				_skybox.SetTexture(TexId, hasBackdrop ? sky.Backdrop : sky.Cubemap);
 				// the shader declares its exposure as a gamma value and gets it linear in a linear project
 				_skybox.SetFloat(ExposureId, Mathf.LinearToGammaSpace(hasBackdrop ? SkyScale(sky.ExposureEv + sky.BackdropExposureEv) : scale));
@@ -121,7 +132,7 @@ namespace VisualPinball.Unity.Urp
 			if (hasBackdrop) {
 				RenderSettings.ambientMode = AmbientMode.Custom;
 				RenderSettings.ambientProbe = ambient;
-			} else {
+			} else if (cube) {
 				RenderSettings.ambientMode = AmbientMode.Skybox;
 				_ambient.Release();
 			}
@@ -146,7 +157,7 @@ namespace VisualPinball.Unity.Urp
 					RenderSettings.fogEndDistance = fog.End;
 				}
 			}
-			if (!hasBackdrop) {
+			if (cube && !hasBackdrop) {
 				UrpEnvironmentApplier.RefreshAmbient();
 			}
 		}
@@ -161,10 +172,8 @@ namespace VisualPinball.Unity.Urp
 				return;
 			}
 			_applied = false;
-			_saved.Restore();
-			_saved = default;
-			ReleaseReflection();
-			_ambient.Release();
+			_savedFog.Restore();
+			ReleaseSky();
 			if (_skybox != null) {
 				if (Application.isPlaying) {
 					Object.Destroy(_skybox);
@@ -173,6 +182,20 @@ namespace VisualPinball.Unity.Urp
 				}
 				_skybox = null;
 			}
+		}
+
+		// The scene's sky, ambient light and reflections as they were before the room's, at the environment intensity
+		// chosen meanwhile.
+		private void ReleaseSky()
+		{
+			if (!_skyTaken) {
+				return;
+			}
+			_skyTaken = false;
+			_savedSky.Restore();
+			_savedSky = default;
+			ReleaseReflection();
+			_ambient.Release();
 			UrpEnvironmentApplier.RoomChanged();
 		}
 
@@ -256,55 +279,58 @@ namespace VisualPinball.Unity.Urp
 				throw new InvalidPackageException($"The room's lightmap '{lightmap.name}' takes {bytes >> 20} MiB under URP, more than the {maxBytes >> 20} MiB of lighting data left.");
 			}
 			var material = LightmapScaleMaterial();
-			var target = new RenderTexture(new RenderTextureDescriptor(lightmap.width, lightmap.height, format, 0, mips) {
-				useMipMap = mips > 1,
-				autoGenerateMips = false,
-				sRGB = false,
-			}) { name = lightmap.name + " (URP)" };
+			material.SetFloat(ScaleId, scale);
 			Texture2D copy = null;
 			try {
-				if (!target.Create()) {
-					throw new InvalidOperationException("The room's lightmap can't be converted for URP: no render target.");
-				}
-				material.SetFloat(ScaleId, scale);
-				var previous = RenderTexture.active;
-				try {
-					Graphics.Blit(lightmap, target, material, 0);
-				} finally {
-					RenderTexture.active = previous;
-				}
-				// the scale is linear: the scaled mips are the lightmap's mips scaled
-				if (mips > 1) {
-					target.GenerateMips();
-				}
 				copy = new Texture2D(lightmap.width, lightmap.height, format, mips, TextureCreationFlags.DontInitializePixels | (mips > 1 ? TextureCreationFlags.MipChain : TextureCreationFlags.None)) {
 					name = lightmap.name + " (URP)",
 					wrapMode = lightmap.wrapMode,
 					filterMode = lightmap.filterMode,
 					anisoLevel = lightmap.anisoLevel,
 				};
-				if ((SystemInfo.copyTextureSupport & CopyTextureSupport.RTToTexture) != 0) {
-					// GPU only: the texture keeps no copy in memory
+				var onGpu = (SystemInfo.copyTextureSupport & CopyTextureSupport.RTToTexture) != 0;
+				if (onGpu) {
+					// the texture keeps no copy in memory
 					copy.Apply(false, true);
-					for (var mip = 0; mip < mips; mip++) {
-						Graphics.CopyTexture(target, 0, mip, copy, 0, mip);
-					}
-				} else {
-					for (var mip = 0; mip < mips; mip++) {
-						var readback = AsyncGPUReadback.Request(target, mip);
-						readback.WaitForCompletion();
-						if (readback.hasError) {
-							throw new InvalidOperationException("The room's lightmap can't be converted for URP: the GPU readback failed.");
-						}
-						copy.SetPixelData(readback.GetData<byte>(), mip);
-					}
+				}
+				// the mips as they were baked, whose borders between charts new ones would bleed over
+				for (var mip = 0; mip < mips; mip++) {
+					ScaleMip(lightmap, copy, mip, material, onGpu);
+				}
+				if (!onGpu) {
 					copy.Apply(false, true);
 				}
 				return copy;
 			} catch {
 				DestroyObject(copy);
 				throw;
+			}
+		}
+
+		private static void ScaleMip(Texture2D lightmap, Texture2D copy, int mip, Material material, bool onGpu)
+		{
+			var target = new RenderTexture(new RenderTextureDescriptor(System.Math.Max(1, lightmap.width >> mip), System.Math.Max(1, lightmap.height >> mip), copy.graphicsFormat, 0) {
+				sRGB = false,
+			}) { name = copy.name };
+			var previous = RenderTexture.active;
+			try {
+				if (!target.Create()) {
+					throw new InvalidOperationException("The room's lightmap can't be converted for URP: no render target.");
+				}
+				material.SetFloat(LodId, mip);
+				Graphics.Blit(lightmap, target, material, 0);
+				if (onGpu) {
+					Graphics.CopyTexture(target, 0, 0, copy, 0, mip);
+					return;
+				}
+				var readback = AsyncGPUReadback.Request(target, 0);
+				readback.WaitForCompletion();
+				if (readback.hasError) {
+					throw new InvalidOperationException("The room's lightmap can't be converted for URP: the GPU readback failed.");
+				}
+				copy.SetPixelData(readback.GetData<byte>(), mip);
 			} finally {
+				RenderTexture.active = previous;
 				target.Release();
 				DestroyObject(target);
 			}
@@ -344,14 +370,13 @@ namespace VisualPinball.Unity.Urp
 			}
 		}
 
-		// A copy of the scene's skybox when it is a cubemap skybox, which the build is known to have; the shader
-		// by its name otherwise.
+		// Of the template, which brings the shader into builds. Not of the scene's skybox: its tint isn't the room's.
 		private static Material CreateSkybox()
 		{
-			var scene = RenderSettings.skybox;
+			var template = Resources.Load<Material>(SkyboxTemplate);
 			Material material = null;
-			if (scene != null && scene.shader != null && scene.shader.name == SkyboxShader) {
-				material = new Material(scene);
+			if (template != null && template.shader != null && template.shader.name == SkyboxShader) {
+				material = new Material(template);
 			} else {
 				var shader = Shader.Find(SkyboxShader);
 				if (shader != null) {
@@ -367,7 +392,7 @@ namespace VisualPinball.Unity.Urp
 			return material;
 		}
 
-		private struct RenderSettingsState
+		private struct SkyState
 		{
 			private Material _skybox;
 			private AmbientMode _ambientMode;
@@ -375,26 +400,14 @@ namespace VisualPinball.Unity.Urp
 			private DefaultReflectionMode _reflectionMode;
 			private Texture _customReflection;
 			private float _reflectionIntensity;
-			private bool _fog;
-			private Color _fogColor;
-			private FogMode _fogMode;
-			private float _fogDensity;
-			private float _fogStart;
-			private float _fogEnd;
 
-			public static RenderSettingsState Capture() => new() {
+			public static SkyState Capture() => new() {
 				_skybox = RenderSettings.skybox,
 				_ambientMode = RenderSettings.ambientMode,
 				_ambientProbe = RenderSettings.ambientProbe,
 				_reflectionMode = RenderSettings.defaultReflectionMode,
 				_customReflection = RenderSettings.customReflectionTexture,
 				_reflectionIntensity = RenderSettings.reflectionIntensity,
-				_fog = RenderSettings.fog,
-				_fogColor = RenderSettings.fogColor,
-				_fogMode = RenderSettings.fogMode,
-				_fogDensity = RenderSettings.fogDensity,
-				_fogStart = RenderSettings.fogStartDistance,
-				_fogEnd = RenderSettings.fogEndDistance,
 			};
 
 			public void Restore()
@@ -406,6 +419,29 @@ namespace VisualPinball.Unity.Urp
 				RenderSettings.defaultReflectionMode = _reflectionMode;
 				RenderSettings.customReflectionTexture = _customReflection;
 				RenderSettings.reflectionIntensity = _reflectionIntensity;
+			}
+		}
+
+		private struct FogState
+		{
+			private bool _fog;
+			private Color _fogColor;
+			private FogMode _fogMode;
+			private float _fogDensity;
+			private float _fogStart;
+			private float _fogEnd;
+
+			public static FogState Capture() => new() {
+				_fog = RenderSettings.fog,
+				_fogColor = RenderSettings.fogColor,
+				_fogMode = RenderSettings.fogMode,
+				_fogDensity = RenderSettings.fogDensity,
+				_fogStart = RenderSettings.fogStartDistance,
+				_fogEnd = RenderSettings.fogEndDistance,
+			};
+
+			public void Restore()
+			{
 				RenderSettings.fog = _fog;
 				RenderSettings.fogColor = _fogColor;
 				RenderSettings.fogMode = _fogMode;

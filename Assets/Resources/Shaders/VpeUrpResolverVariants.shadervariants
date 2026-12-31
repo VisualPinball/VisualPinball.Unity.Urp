@@ -372,7 +372,7 @@ ShaderVariantCollection:
         passType: 0
       - keywords: _ALPHATEST_ON
         passType: 0
-      - keywords: _SURFACE_TYPE_TRANSPARENT
+      - keywords: _SURFACE_TYPE_TRANSPARENT _TRANSPARENT_RECEIVE_FOG
         passType: 0
       - keywords:
         passType: 13

@@ -70,7 +70,7 @@ namespace VisualPinball.Unity.Urp
 		private static readonly string[][] UnlitSurfaces = {
 			new string[0],
 			new[] { "_ALPHATEST_ON" },
-			new[] { "_SURFACE_TYPE_TRANSPARENT" },
+			new[] { "_SURFACE_TYPE_TRANSPARENT", "_TRANSPARENT_RECEIVE_FOG" },
 		};
 
 		// URP/Unlit's forward pass has no LightMode tag, which a variant collection files under the Normal pass type; its
