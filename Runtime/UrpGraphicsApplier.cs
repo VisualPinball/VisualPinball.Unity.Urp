@@ -451,6 +451,18 @@ namespace VisualPinball.Unity.Urp
 			CameraStates.Clear();
 		}
 
+		// What the asset had before VPE changed it, kept at the first change of any kind.
+		private static PipelineState OriginalState(UniversalRenderPipelineAsset pipeline)
+		{
+			if (!PipelineStates.TryGetValue(pipeline, out var original)) {
+				original = VrAssets.TryGetValue(pipeline, out var held)
+					? new PipelineState { Scale = held.Scale, Msaa = held.Msaa }
+					: new PipelineState { Scale = pipeline.renderScale, Msaa = pipeline.msaaSampleCount };
+				PipelineStates.Add(pipeline, original);
+			}
+			return original;
+		}
+
 		private static void RestorePipeline(UniversalRenderPipelineAsset pipeline, PipelineState original)
 		{
 			pipeline.renderScale = original.Scale;
@@ -461,10 +473,7 @@ namespace VisualPinball.Unity.Urp
 		{
 			if (GraphicsSettings.currentRenderPipeline is not UniversalRenderPipelineAsset pipeline) return VpeUpscaler.Off;
 			var urp = RenderPipelineManager.currentPipeline as UrpPipeline;
-			if (!PipelineStates.TryGetValue(pipeline, out var original)) {
-				original = new PipelineState { Scale = pipeline.renderScale, Msaa = pipeline.msaaSampleCount };
-				PipelineStates.Add(pipeline, original);
-			}
+			var original = OriginalState(pipeline);
 			if (_pipelineDefaultUpscalerId == null && urp != null) {
 				_pipelineDefaultUpscalerId = CurrentUpscalerId(urp);
 			}
@@ -1487,11 +1496,8 @@ namespace VisualPinball.Unity.Urp
 			if (GraphicsSettings.currentRenderPipeline is not UniversalRenderPipelineAsset pipeline) {
 				return;
 			}
-			if (!VrAssets.ContainsKey(pipeline)) {
-				VrAssets[pipeline] = PipelineStates.TryGetValue(pipeline, out var original)
-					? (original.Msaa, original.Scale)
-					: (pipeline.msaaSampleCount, pipeline.renderScale);
-			}
+			var original = OriginalState(pipeline);
+			VrAssets[pipeline] = (original.Msaa, original.Scale);
 			pipeline.msaaSampleCount = VpeVrGraphics.SessionMsaaSamples;
 			pipeline.renderScale = VpeVrGraphics.SessionResolutionScale;
 		}
@@ -1523,11 +1529,8 @@ namespace VisualPinball.Unity.Urp
 			// renders.
 			UniversalRenderPipelineAsset held = null;
 			if (vr && VpeVrGraphics.Active && GraphicsSettings.currentRenderPipeline is UniversalRenderPipelineAsset pipeline) {
-				if (!VrAssets.ContainsKey(pipeline)) {
-					VrAssets[pipeline] = PipelineStates.TryGetValue(pipeline, out var original)
-						? (original.Msaa, original.Scale)
-						: (pipeline.msaaSampleCount, pipeline.renderScale);
-				}
+				var original = OriginalState(pipeline);
+				VrAssets[pipeline] = (original.Msaa, original.Scale);
 				// the session's: a change mid-session would make the eye targets again, which D3D12 doesn't survive
 				pipeline.msaaSampleCount = VpeVrGraphics.SessionMsaaSamples;
 				pipeline.renderScale = VpeVrGraphics.SessionResolutionScale;
