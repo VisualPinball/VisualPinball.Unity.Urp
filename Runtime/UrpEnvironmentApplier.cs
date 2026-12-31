@@ -156,6 +156,9 @@ namespace VisualPinball.Unity.Urp
 				light.spotAngle = spec.SpotAngle;
 				light.innerSpotAngle = spec.SpotAngle * spec.InnerSpotPercent / 100f;
 				light.range = spec.Range;
+				if (spec.ShadowNearPlane > 0f) {
+					light.shadowNearPlane = spec.ShadowNearPlane;
+				}
 			}
 			// the graphics settings may allow less
 			UrpGraphicsApplier.LightConfigured(light);
