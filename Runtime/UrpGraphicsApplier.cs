@@ -104,6 +104,8 @@ namespace VisualPinball.Unity.Urp
 			RestoreVolumeOriginals();
 			RestoreUpscalerState();
 			RestoreShadowState();
+			// hidden and not saved, it would outlive this class, which knows it
+			DestroyVrVolume(immediately: true);
 		}
 #endif
 
@@ -549,9 +551,10 @@ namespace VisualPinball.Unity.Urp
 		private const float SingleCascadeMaxDistance = 12f;
 		private const float ExtendedRoomBoundsThreshold = 6f; // table+cabinet+backbox fits well under 6 m diagonal
 		private const float MaxShadowRendererSize = 100f; // skip giant sky spheres/terrains while keeping large arcade/VR rooms
-		// in a headset: how far around what casts shadows they are drawn on the floor and walls, and how far the head
-		// moves before the shadows are fitted to where it is again
+		// in a headset: how far around what casts shadows they are drawn on the floor and walls, at least and at most where a
+		// low light throws them, and how far the head moves before the shadows are fitted to where it is again
 		private const float ShadowReach = 2f;
+		private const float MaxShadowThrow = 6f;
 		private const float HeadStep = 0.25f;
 		// in a headset: room renderers whose bounds are looked at per frame
 		private const int RoomRenderersPerFrame = 32;
@@ -577,6 +580,7 @@ namespace VisualPinball.Unity.Urp
 			public Matrix4x4 PlayfieldMatrix;
 			public bool HasLocalBounds;
 			public bool HasWorldBounds;
+			public Vector3 ShadowThrow;
 
 			public bool Equals(ShadowFitSnapshot other)
 				=> ReferenceEquals(Pipeline, other.Pipeline)
@@ -587,7 +591,8 @@ namespace VisualPinball.Unity.Urp
 					&& Stereo == other.Stereo
 					&& PlayfieldMatrix == other.PlayfieldMatrix
 					&& HasLocalBounds == other.HasLocalBounds
-					&& HasWorldBounds == other.HasWorldBounds;
+					&& HasWorldBounds == other.HasWorldBounds
+					&& ShadowThrow == other.ShadowThrow;
 		}
 
 		private struct TrackedRoomRenderer
@@ -622,6 +627,7 @@ namespace VisualPinball.Unity.Urp
 		private static Vector3 _roomReceiversMin;
 		private static Vector3 _roomReceiversMax;
 		private static int _nextRoomRenderer;
+		private static readonly List<Light> DirectionalLights = new();
 		private static Vector3 _fittedHeadPosition = Vector3.positiveInfinity;
 		// the room whose lights have the settings' shadows
 		private static Transform _litRoom;
@@ -679,6 +685,7 @@ namespace VisualPinball.Unity.Urp
 			_hasFallbackTableBounds = false;
 			_lastFallbackTableMatrix = Matrix4x4.identity;
 			TrackedRoomRenderers.Clear();
+			DirectionalLights.Clear();
 			RebuildWorldRoomBoundsFromTracked();
 			_shadowBoundsDirty = false;
 			_lastNonTableHierarchyCount = -1;
@@ -798,8 +805,36 @@ namespace VisualPinball.Unity.Urp
 			}
 		}
 
+		// How far from what casts them, and to where, the light throws shadows, per meter that stands above the floor: the
+		// lower the light, the further. Of the directional lights only the one URP takes as its main light throws any: the
+		// scene's sun, else the brightest.
+		private static Vector3 GetShadowThrow()
+		{
+			Light main = null;
+			var sun = RenderSettings.sun;
+			for (var i = 0; i < DirectionalLights.Count; i++) {
+				var light = DirectionalLights[i];
+				if (light == null || !light.isActiveAndEnabled || light.type != LightType.Directional) {
+					continue;
+				}
+				if (light == sun) {
+					main = light;
+					break;
+				}
+				if (light.intensity > (main != null ? main.intensity : 0f)) {
+					main = light;
+				}
+			}
+			if (main == null || main.shadows == LightShadows.None) {
+				return Vector3.zero;
+			}
+			var direction = main.transform.forward;
+			// level or from below: as far as it gets
+			return new Vector3(direction.x, 0f, direction.z) / Mathf.Max(-direction.y, 1e-3f);
+		}
+
 		// The room as the shadows have to cover it. In a headset, what only receives shadows (a floor of 18 m) counts up to
-		// ShadowReach around the table and what else casts them.
+		// ShadowReach around the table and what else casts them, and further where a low light throws them.
 		private static bool TryGetRoomBounds(bool stereo, Matrix4x4 playfieldMatrix, out Vector3 roomMin, out Vector3 roomMax)
 		{
 			if (!stereo || !_hasRoomReceivers) {
@@ -822,8 +857,10 @@ namespace VisualPinball.Unity.Urp
 			var hasRoom = _hasRoomCasters;
 			roomMin = _roomCastersMin;
 			roomMax = _roomCastersMax;
-			var reachedMin = Vector3.Max(_roomReceiversMin, castersMin - Vector3.one * ShadowReach);
-			var reachedMax = Vector3.Min(_roomReceiversMax, castersMax + Vector3.one * ShadowReach);
+			var height = Mathf.Max(0f, castersMax.y - _roomReceiversMin.y);
+			var thrown = Vector3.ClampMagnitude(GetShadowThrow() * height, MaxShadowThrow);
+			var reachedMin = Vector3.Max(_roomReceiversMin, castersMin + Vector3.Min(thrown, Vector3.one * -ShadowReach));
+			var reachedMax = Vector3.Min(_roomReceiversMax, castersMax + Vector3.Max(thrown, Vector3.one * ShadowReach));
 			if (hasCasters && reachedMin.x <= reachedMax.x && reachedMin.y <= reachedMax.y && reachedMin.z <= reachedMax.z) {
 				EncapsulateAxisAlignedBox(reachedMin, reachedMax, ref roomMin, ref roomMax, ref hasRoom);
 			}
@@ -934,6 +971,12 @@ namespace VisualPinball.Unity.Urp
 			_hasFallbackTableBounds = false;
 			_shadowBoundsDirty = false;
 			TrackedRoomRenderers.Clear();
+			DirectionalLights.Clear();
+			foreach (var light in UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Include)) {
+				if (light.type == LightType.Directional) {
+					DirectionalLights.Add(light);
+				}
+			}
 			var headsetRig = HeadsetRig();
 
 			var hasValidPlayfieldMatrix = false;
@@ -1152,6 +1195,7 @@ namespace VisualPinball.Unity.Urp
 				PlayfieldMatrix = playfieldMatrix,
 				HasLocalBounds = _hasLocalShadowBounds && activeCamera != null,
 				HasWorldBounds = hasWorldBounds && activeCamera != null,
+				ShadowThrow = stereo ? GetShadowThrow() : Vector3.zero,
 			};
 			if (_hasLastShadowFit && _lastShadowFit.Equals(snapshot)) {
 				return;
@@ -1718,7 +1762,7 @@ namespace VisualPinball.Unity.Urp
 			_vrVolume.gameObject.layer = layer;
 		}
 
-		private static void DestroyVrVolume()
+		private static void DestroyVrVolume(bool immediately = false)
 		{
 			if (ReferenceEquals(_vrVolume, null)) {
 				return;
@@ -1726,12 +1770,20 @@ namespace VisualPinball.Unity.Urp
 			if (_vrVolume != null) {
 				var profile = _vrVolume.sharedProfile;
 				var go = _vrVolume.gameObject;
-				if (Application.isPlaying) {
+				// the profile doesn't take its components along
+				var components = profile != null ? profile.components.ToArray() : System.Array.Empty<VolumeComponent>();
+				if (Application.isPlaying && !immediately) {
 					UnityEngine.Object.Destroy(go);
 					UnityEngine.Object.Destroy(profile);
+					foreach (var component in components) {
+						UnityEngine.Object.Destroy(component);
+					}
 				} else {
 					UnityEngine.Object.DestroyImmediate(go);
 					UnityEngine.Object.DestroyImmediate(profile);
+					foreach (var component in components) {
+						UnityEngine.Object.DestroyImmediate(component);
+					}
 				}
 			}
 			_vrVolume = null;
