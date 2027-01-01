@@ -214,7 +214,10 @@ namespace VisualPinball.Unity.Urp
 
 		// SSR, GTAO/SSAO and Surface Cache GI are renderer features of the pipeline asset's renderers,
 		// which a tier can come without. Surface Cache GI also requires an inline ray tracing backend.
-		private static bool IsEffectSupported(VpeEffect effect) => IsEffectSupported(GraphicsSettings.currentRenderPipeline, effect);
+		// A headset never gets SSR, whatever its tier can do.
+		private static bool IsEffectSupported(VpeEffect effect)
+			=> !(effect == VpeEffect.ScreenSpaceReflections && VpeVrGraphics.AppliesTo(VpeGraphics.TargetCamera))
+				&& IsEffectSupported(GraphicsSettings.currentRenderPipeline, effect);
 
 		// The same for a tier that isn't the active one: its asset says what it renders without a switch to it.
 		private static bool IsEffectSupportedAt(int qualityLevel, VpeEffect effect)
@@ -227,7 +230,7 @@ namespace VisualPinball.Unity.Urp
 				return false;
 			}
 			return effect switch {
-				VpeEffect.ScreenSpaceReflections => !VpeVrGraphics.AppliesTo(VpeGraphics.TargetCamera) && HasBuildResourcesAndVariants(effect)
+				VpeEffect.ScreenSpaceReflections => HasBuildResourcesAndVariants(effect)
 					&& HasRendererFeature<ScreenSpaceReflectionRendererFeature>(pipeline),
 				VpeEffect.AmbientOcclusion => HasBuildResourcesAndVariants(effect)
 					&& HasRendererFeature<ScreenSpaceAmbientOcclusion>(pipeline),
