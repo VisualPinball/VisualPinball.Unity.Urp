@@ -52,8 +52,16 @@ namespace VisualPinball.Unity.Urp
 			EnsureInitialBuildFeaturesCaptured();
 			_upscaler = VpeUpscaler.Off;
 			_antiAliasing = -1;
+			_vr = false;
+			_vrCamera = null;
+			ReleaseVrAsset(null, true);
+			DestroyVrVolume();
+			VpeVrGraphics.PipelineScalesResolution = true;
 			RenderPipelineManager.activeRenderPipelineCreated -= OnRenderPipelineCreated;
 			RenderPipelineManager.activeRenderPipelineCreated += OnRenderPipelineCreated;
+			VpeVrGraphics.PipelineFixesEyeTargets = true;
+			VpeVrGraphics.SessionStarting -= SeedVrAsset;
+			VpeVrGraphics.SessionStarting += SeedVrAsset;
 			VpeGraphics.Register(new UrpGraphicsApplier());
 			VpeGraphics.UpscalerSupport = IsUpscalerSupported;
 			VpeGraphics.MotionBlurSupported = true;
@@ -96,6 +104,8 @@ namespace VisualPinball.Unity.Urp
 			RestoreVolumeOriginals();
 			RestoreUpscalerState();
 			RestoreShadowState();
+			// hidden and not saved, it would outlive this class, which knows it
+			DestroyVrVolume(immediately: true);
 		}
 #endif
 
@@ -204,7 +214,10 @@ namespace VisualPinball.Unity.Urp
 
 		// SSR, GTAO/SSAO and Surface Cache GI are renderer features of the pipeline asset's renderers,
 		// which a tier can come without. Surface Cache GI also requires an inline ray tracing backend.
-		private static bool IsEffectSupported(VpeEffect effect) => IsEffectSupported(GraphicsSettings.currentRenderPipeline, effect);
+		// A headset never gets SSR, whatever its tier can do.
+		private static bool IsEffectSupported(VpeEffect effect)
+			=> !(effect == VpeEffect.ScreenSpaceReflections && VpeVrGraphics.AppliesTo(VpeGraphics.TargetCamera))
+				&& IsEffectSupported(GraphicsSettings.currentRenderPipeline, effect);
 
 		// The same for a tier that isn't the active one: its asset says what it renders without a switch to it.
 		private static bool IsEffectSupportedAt(int qualityLevel, VpeEffect effect)
@@ -443,6 +456,18 @@ namespace VisualPinball.Unity.Urp
 			CameraStates.Clear();
 		}
 
+		// What the asset had before VPE changed it, kept at the first change of any kind.
+		private static PipelineState OriginalState(UniversalRenderPipelineAsset pipeline)
+		{
+			if (!PipelineStates.TryGetValue(pipeline, out var original)) {
+				original = VrAssets.TryGetValue(pipeline, out var held)
+					? new PipelineState { Scale = held.Scale, Msaa = held.Msaa }
+					: new PipelineState { Scale = pipeline.renderScale, Msaa = pipeline.msaaSampleCount };
+				PipelineStates.Add(pipeline, original);
+			}
+			return original;
+		}
+
 		private static void RestorePipeline(UniversalRenderPipelineAsset pipeline, PipelineState original)
 		{
 			pipeline.renderScale = original.Scale;
@@ -453,10 +478,7 @@ namespace VisualPinball.Unity.Urp
 		{
 			if (GraphicsSettings.currentRenderPipeline is not UniversalRenderPipelineAsset pipeline) return VpeUpscaler.Off;
 			var urp = RenderPipelineManager.currentPipeline as UrpPipeline;
-			if (!PipelineStates.TryGetValue(pipeline, out var original)) {
-				original = new PipelineState { Scale = pipeline.renderScale, Msaa = pipeline.msaaSampleCount };
-				PipelineStates.Add(pipeline, original);
-			}
+			var original = OriginalState(pipeline);
 			if (_pipelineDefaultUpscalerId == null && urp != null) {
 				_pipelineDefaultUpscalerId = CurrentUpscalerId(urp);
 			}
@@ -496,11 +518,21 @@ namespace VisualPinball.Unity.Urp
 
 		public void Apply(VpeGraphicsSettings settings)
 		{
+			var cam = VpeGraphics.TargetCamera;
+			// A headset renders its profile, and leaves out what it doesn't render, whatever the host asks for.
+			// Among it the SSR feature, which renders one eye only: its eye index is commented out, it dispatches
+			// one slice and uses view 0's matrices.
+			_vr = VpeVrGraphics.AppliesTo(cam);
+			settings = VpeVrGraphics.ForCamera(settings, cam);
 			_antiAliasing = Mathf.Clamp(settings.AntiAliasing, 0, 3);
 			_upscaler = (VpeUpscaler)settings.Upscaler;
 			_upscalerQuality = Mathf.Clamp(settings.UpscalerQuality, 0, 3);
-			ApplyCameraAntialiasing(Camera.main);
+			// only here, where the settings go to the target: cabinet projection callbacks apply other cameras
+			ReleaseVrCamera(_vr ? cam : null);
+			_vrCamera = _vr ? cam : null;
+			ApplyCameraAntialiasing(cam);
 			ApplyVolume(settings);
+			ApplyVrVolume(cam);
 			ApplyRendererFeatures(settings);
 			_shadows = (VpeShadows)Mathf.Clamp(settings.Shadows, 0, 2);
 			ApplyShadows();
@@ -511,7 +543,8 @@ namespace VisualPinball.Unity.Urp
 		// main map; High keeps soft shadows and full map resolution. Because URP renders directional shadow cascades
 		// uncached every frame, desktop and cabinet views use a single cascade tightly fitted to the playfield,
 		// cabinet/backbox, and any shadowed room geometry (mirroring HDRP's FitToPlayfield), expanding to 2 cascades
-		// only when an extended room or XR setup requires broader shadow coverage. Original pipeline asset values
+		// only when an extended room or XR setup requires broader shadow coverage. In a headset a room is around the table:
+		// there, what only receives shadows counts no further than they can fall from what casts them. Original pipeline asset values
 		// are preserved for Off, tier switches, and Editor exit.
 		private const int LowShadowResolution = 1024;
 		private const float ShadowDistanceMargin = 0.25f;
@@ -521,6 +554,13 @@ namespace VisualPinball.Unity.Urp
 		private const float SingleCascadeMaxDistance = 12f;
 		private const float ExtendedRoomBoundsThreshold = 6f; // table+cabinet+backbox fits well under 6 m diagonal
 		private const float MaxShadowRendererSize = 100f; // skip giant sky spheres/terrains while keeping large arcade/VR rooms
+		// in a headset: how far around what casts shadows they are drawn on the floor and walls, at least and at most where a
+		// low light throws them, and how far the head moves before the shadows are fitted to where it is again
+		private const float ShadowReach = 2f;
+		private const float MaxShadowThrow = 6f;
+		private const float HeadStep = 0.25f;
+		// in a headset: room renderers whose bounds are looked at per frame
+		private const int RoomRenderersPerFrame = 32;
 		private const int SingleShadowCascadeCount = 1;
 		private const int ExtendedShadowCascadeCount = 2;
 
@@ -543,6 +583,7 @@ namespace VisualPinball.Unity.Urp
 			public Matrix4x4 PlayfieldMatrix;
 			public bool HasLocalBounds;
 			public bool HasWorldBounds;
+			public Vector3 ShadowThrow;
 
 			public bool Equals(ShadowFitSnapshot other)
 				=> ReferenceEquals(Pipeline, other.Pipeline)
@@ -553,13 +594,15 @@ namespace VisualPinball.Unity.Urp
 					&& Stereo == other.Stereo
 					&& PlayfieldMatrix == other.PlayfieldMatrix
 					&& HasLocalBounds == other.HasLocalBounds
-					&& HasWorldBounds == other.HasWorldBounds;
+					&& HasWorldBounds == other.HasWorldBounds
+					&& ShadowThrow == other.ShadowThrow;
 		}
 
 		private struct TrackedRoomRenderer
 		{
 			public Renderer Renderer;
 			public bool Active;
+			public bool Casts;
 			public Bounds Bounds;
 		}
 
@@ -579,6 +622,18 @@ namespace VisualPinball.Unity.Urp
 		private static bool _hasRoomWorldBounds;
 		private static Vector3 _roomWorldMin;
 		private static Vector3 _roomWorldMax;
+		// the same apart: what casts shadows, and what only receives them
+		private static bool _hasRoomCasters;
+		private static Vector3 _roomCastersMin;
+		private static Vector3 _roomCastersMax;
+		private static bool _hasRoomReceivers;
+		private static Vector3 _roomReceiversMin;
+		private static Vector3 _roomReceiversMax;
+		private static int _nextRoomRenderer;
+		private static readonly List<Light> DirectionalLights = new();
+		private static Vector3 _fittedHeadPosition = Vector3.positiveInfinity;
+		// the room whose lights have the settings' shadows
+		private static Transform _litRoom;
 		private static bool _shadowBoundsDirty;
 		private static int _lastNonTableHierarchyCount = -1;
 		private static int _lastBoundsCheckFrame = -1;
@@ -632,11 +687,12 @@ namespace VisualPinball.Unity.Urp
 			_hasLocalShadowBounds = false;
 			_hasFallbackTableBounds = false;
 			_lastFallbackTableMatrix = Matrix4x4.identity;
-			_hasRoomWorldBounds = false;
+			TrackedRoomRenderers.Clear();
+			DirectionalLights.Clear();
+			RebuildWorldRoomBoundsFromTracked();
 			_shadowBoundsDirty = false;
 			_lastNonTableHierarchyCount = -1;
 			_lastBoundsCheckFrame = -1;
-			TrackedRoomRenderers.Clear();
 		}
 
 		private static void OnShadowSceneLoaded(Scene scene, LoadSceneMode mode) => _shadowBoundsDirty = true;
@@ -685,13 +741,22 @@ namespace VisualPinball.Unity.Urp
 			return size.sqrMagnitude > 1e-8f && size.magnitude < MaxShadowRendererSize;
 		}
 
+		// What the player in the headset carries around: the head's shadow and the controllers.
+		private static Transform HeadsetRig()
+		{
+			var camera = VpeGraphics.TargetCamera;
+			return camera != null && camera.stereoEnabled ? camera.transform.parent : null;
+		}
+
 		// Updates bounds of already-known room renderers (moving/animated props or toggled room meshes) without
-		// rescanning the scene or rebuilding table bounds, reading Renderer.bounds at most once per renderer.
-		private static bool UpdateTrackedRoomBounds(out bool needsDiscovery)
+		// rescanning the scene or rebuilding table bounds; in a headset, a few of them per frame.
+		private static bool UpdateTrackedRoomBounds(bool stereo, out bool needsDiscovery)
 		{
 			needsDiscovery = false;
 			var changed = false;
-			for (var i = 0; i < TrackedRoomRenderers.Count; i++) {
+			var count = stereo ? Mathf.Min(RoomRenderersPerFrame, TrackedRoomRenderers.Count) : TrackedRoomRenderers.Count;
+			for (var n = 0; n < count; n++) {
+				var i = _nextRoomRenderer = (_nextRoomRenderer + 1) % TrackedRoomRenderers.Count;
 				var entry = TrackedRoomRenderers[i];
 				var r = entry.Renderer;
 				if (r == null) {
@@ -699,8 +764,10 @@ namespace VisualPinball.Unity.Urp
 					return false;
 				}
 				var active = TryGetActiveRoomRendererBounds(r, out var currentBounds);
-				if (active != entry.Active) {
+				var casts = r.shadowCastingMode != ShadowCastingMode.Off;
+				if (active != entry.Active || casts != entry.Casts) {
 					entry.Active = active;
+					entry.Casts = casts;
 					entry.Bounds = active ? currentBounds : default;
 					TrackedRoomRenderers[i] = entry;
 					changed = true;
@@ -719,22 +786,91 @@ namespace VisualPinball.Unity.Urp
 
 		private static void RebuildWorldRoomBoundsFromTracked()
 		{
-			var hasRoom = false;
-			var roomMin = Vector3.zero;
-			var roomMax = Vector3.zero;
+			_hasRoomCasters = false;
+			_hasRoomReceivers = false;
 			for (var i = 0; i < TrackedRoomRenderers.Count; i++) {
 				var entry = TrackedRoomRenderers[i];
 				if (!entry.Active) {
 					continue;
 				}
-				EncapsulateAxisAlignedBox(entry.Bounds.min, entry.Bounds.max, ref roomMin, ref roomMax, ref hasRoom);
+				if (entry.Casts) {
+					EncapsulateAxisAlignedBox(entry.Bounds.min, entry.Bounds.max, ref _roomCastersMin, ref _roomCastersMax, ref _hasRoomCasters);
+				} else {
+					EncapsulateAxisAlignedBox(entry.Bounds.min, entry.Bounds.max, ref _roomReceiversMin, ref _roomReceiversMax, ref _hasRoomReceivers);
+				}
 			}
-			_hasRoomWorldBounds = hasRoom;
-			_roomWorldMin = roomMin;
-			_roomWorldMax = roomMax;
+			_hasRoomWorldBounds = false;
+			if (_hasRoomCasters) {
+				EncapsulateAxisAlignedBox(_roomCastersMin, _roomCastersMax, ref _roomWorldMin, ref _roomWorldMax, ref _hasRoomWorldBounds);
+			}
+			if (_hasRoomReceivers) {
+				EncapsulateAxisAlignedBox(_roomReceiversMin, _roomReceiversMax, ref _roomWorldMin, ref _roomWorldMax, ref _hasRoomWorldBounds);
+			}
 		}
 
-		private static bool TryGetCombinedWorldBounds(out Vector3 worldMin, out Vector3 worldMax)
+		// How far from what casts them, and to where, the light throws shadows, per meter that stands above the floor: the
+		// lower the light, the further. Of the directional lights only the one URP takes as its main light throws any: the
+		// scene's sun, else the brightest.
+		private static Vector3 GetShadowThrow()
+		{
+			Light main = null;
+			var sun = RenderSettings.sun;
+			for (var i = 0; i < DirectionalLights.Count; i++) {
+				var light = DirectionalLights[i];
+				if (light == null || !light.isActiveAndEnabled || light.type != LightType.Directional) {
+					continue;
+				}
+				if (light == sun) {
+					main = light;
+					break;
+				}
+				if (light.intensity > (main != null ? main.intensity : 0f)) {
+					main = light;
+				}
+			}
+			if (main == null || main.shadows == LightShadows.None) {
+				return Vector3.zero;
+			}
+			var direction = main.transform.forward;
+			// level or from below: as far as it gets
+			return new Vector3(direction.x, 0f, direction.z) / Mathf.Max(-direction.y, 1e-3f);
+		}
+
+		// The room as the shadows have to cover it. In a headset, what only receives shadows (a floor of 18 m) counts up to
+		// ShadowReach around the table and what else casts them, and further where a low light throws them.
+		private static bool TryGetRoomBounds(bool stereo, Matrix4x4 playfieldMatrix, out Vector3 roomMin, out Vector3 roomMax)
+		{
+			if (!stereo || !_hasRoomReceivers) {
+				roomMin = _roomWorldMin;
+				roomMax = _roomWorldMax;
+				return _hasRoomWorldBounds;
+			}
+			var hasCasters = false;
+			var castersMin = Vector3.zero;
+			var castersMax = Vector3.zero;
+			if (_hasLocalShadowBounds && _shadowPlayfield != null) {
+				EncapsulateTransformedBox(playfieldMatrix, _shadowLocalMin, _shadowLocalMax, ref castersMin, ref castersMax, ref hasCasters);
+			}
+			if (_hasFallbackTableBounds) {
+				EncapsulateAxisAlignedBox(_fallbackTableWorldMin, _fallbackTableWorldMax, ref castersMin, ref castersMax, ref hasCasters);
+			}
+			if (_hasRoomCasters) {
+				EncapsulateAxisAlignedBox(_roomCastersMin, _roomCastersMax, ref castersMin, ref castersMax, ref hasCasters);
+			}
+			var hasRoom = _hasRoomCasters;
+			roomMin = _roomCastersMin;
+			roomMax = _roomCastersMax;
+			var height = Mathf.Max(0f, castersMax.y - _roomReceiversMin.y);
+			var thrown = Vector3.ClampMagnitude(GetShadowThrow() * height, MaxShadowThrow);
+			var reachedMin = Vector3.Max(_roomReceiversMin, castersMin + Vector3.Min(thrown, Vector3.one * -ShadowReach));
+			var reachedMax = Vector3.Min(_roomReceiversMax, castersMax + Vector3.Max(thrown, Vector3.one * ShadowReach));
+			if (hasCasters && reachedMin.x <= reachedMax.x && reachedMin.y <= reachedMax.y && reachedMin.z <= reachedMax.z) {
+				EncapsulateAxisAlignedBox(reachedMin, reachedMax, ref roomMin, ref roomMax, ref hasRoom);
+			}
+			return hasRoom;
+		}
+
+		private static bool TryGetCombinedWorldBounds(bool stereo, Matrix4x4 playfieldMatrix, out Vector3 worldMin, out Vector3 worldMax)
 		{
 			var hasWorld = false;
 			worldMin = Vector3.zero;
@@ -742,13 +878,15 @@ namespace VisualPinball.Unity.Urp
 			if (_hasFallbackTableBounds) {
 				EncapsulateAxisAlignedBox(_fallbackTableWorldMin, _fallbackTableWorldMax, ref worldMin, ref worldMax, ref hasWorld);
 			}
-			if (_hasRoomWorldBounds) {
-				EncapsulateAxisAlignedBox(_roomWorldMin, _roomWorldMax, ref worldMin, ref worldMax, ref hasWorld);
+			if (TryGetRoomBounds(stereo, playfieldMatrix, out var roomMin, out var roomMax)) {
+				EncapsulateAxisAlignedBox(roomMin, roomMax, ref worldMin, ref worldMax, ref hasWorld);
 			}
 			return hasWorld;
 		}
 
-		private static bool ComputeHasExtendedRoom(Matrix4x4 playfieldMatrix)
+		// Whether more than the table is around to draw shadows for. In a headset only what casts them counts: they fall
+		// next to it.
+		private static bool ComputeHasExtendedRoom(bool stereo, Matrix4x4 playfieldMatrix)
 		{
 			var hasCombined = false;
 			var combinedMin = Vector3.zero;
@@ -761,7 +899,11 @@ namespace VisualPinball.Unity.Urp
 				EncapsulateAxisAlignedBox(_fallbackTableWorldMin, _fallbackTableWorldMax,
 					ref combinedMin, ref combinedMax, ref hasCombined);
 			}
-			if (_hasRoomWorldBounds) {
+			if (stereo) {
+				if (_hasRoomCasters) {
+					EncapsulateAxisAlignedBox(_roomCastersMin, _roomCastersMax, ref combinedMin, ref combinedMax, ref hasCombined);
+				}
+			} else if (_hasRoomWorldBounds) {
 				EncapsulateAxisAlignedBox(_roomWorldMin, _roomWorldMax,
 					ref combinedMin, ref combinedMax, ref hasCombined);
 			}
@@ -784,6 +926,7 @@ namespace VisualPinball.Unity.Urp
 				if (item.Key != null) item.Key.shadows = item.Value;
 			}
 			ShadowLights.Clear();
+			_litRoom = null;
 			RestoreSavedShadowPipeline();
 			_shadows = VpeShadows.High;
 		}
@@ -798,12 +941,20 @@ namespace VisualPinball.Unity.Urp
 				RestoreSavedShadowPipeline();
 			} else {
 				CaptureShadowBounds();
-				ApplyShadowPipeline(pipeline, Camera.main);
+				ApplyShadowPipeline(pipeline, VpeGraphics.TargetCamera);
 				// Fit per shadow-rendering camera before URP creates camera/shadow data so XR and spectator views never conflict.
 				RenderPipelineManager.beginCameraRendering += FitShadowsForCamera;
 				SceneManager.sceneLoaded += OnShadowSceneLoaded;
 				SceneManager.sceneUnloaded += OnShadowSceneUnloaded;
 			}
+			ForgetDestroyedLights();
+			foreach (var light in UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Include)) {
+				ApplyLightShadows(light);
+			}
+		}
+
+		private static void ForgetDestroyedLights()
+		{
 			List<Light> gone = null;
 			foreach (var light in ShadowLights.Keys) {
 				if (light == null) (gone ??= new List<Light>()).Add(light);
@@ -813,9 +964,6 @@ namespace VisualPinball.Unity.Urp
 					ShadowLights.Remove(light);
 				}
 			}
-			foreach (var light in UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Include)) {
-				ApplyLightShadows(light);
-			}
 		}
 
 		private static void CaptureShadowBounds()
@@ -824,9 +972,15 @@ namespace VisualPinball.Unity.Urp
 			_shadowTableRoot = null;
 			_hasLocalShadowBounds = false;
 			_hasFallbackTableBounds = false;
-			_hasRoomWorldBounds = false;
 			_shadowBoundsDirty = false;
 			TrackedRoomRenderers.Clear();
+			DirectionalLights.Clear();
+			foreach (var light in UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Include)) {
+				if (light.type == LightType.Directional) {
+					DirectionalLights.Add(light);
+				}
+			}
+			var headsetRig = HeadsetRig();
 
 			var hasValidPlayfieldMatrix = false;
 			var worldToPlayfield = Matrix4x4.identity;
@@ -851,8 +1005,6 @@ namespace VisualPinball.Unity.Urp
 
 			var fallbackTableMin = Vector3.zero;
 			var fallbackTableMax = Vector3.zero;
-			var roomMin = Vector3.zero;
-			var roomMax = Vector3.zero;
 
 			// Scan renderers on change-driven events: active table renderers (cabinet, backbox, ramps) stay
 			// in playfield-local space (or separate fallback world bounds if the playfield transform is singular);
@@ -878,16 +1030,14 @@ namespace VisualPinball.Unity.Urp
 					} else {
 						EncapsulateAxisAlignedBox(bounds.min, bounds.max, ref fallbackTableMin, ref fallbackTableMax, ref _hasFallbackTableBounds);
 					}
-				} else {
+				} else if (headsetRig == null || !renderer.transform.IsChildOf(headsetRig)) {
 					var active = TryGetActiveRoomRendererBounds(renderer, out var bounds);
 					TrackedRoomRenderers.Add(new TrackedRoomRenderer {
 						Renderer = renderer,
 						Active = active,
+						Casts = renderer.shadowCastingMode != ShadowCastingMode.Off,
 						Bounds = active ? bounds : default,
 					});
-					if (active) {
-						EncapsulateAxisAlignedBox(bounds.min, bounds.max, ref roomMin, ref roomMax, ref _hasRoomWorldBounds);
-					}
 				}
 			}
 
@@ -898,8 +1048,7 @@ namespace VisualPinball.Unity.Urp
 			_lastFallbackTableMatrix = _hasFallbackTableBounds && _shadowTableRoot != null
 				? _shadowTableRoot.localToWorldMatrix
 				: Matrix4x4.identity;
-			_roomWorldMin = roomMin;
-			_roomWorldMax = roomMax;
+			RebuildWorldRoomBoundsFromTracked();
 			_lastNonTableHierarchyCount = CountNonTableRootHierarchies();
 			_lastBoundsCheckFrame = Time.frameCount;
 		}
@@ -960,7 +1109,7 @@ namespace VisualPinball.Unity.Urp
 					|| (_hasLocalShadowBounds && _shadowPlayfield == null)
 					|| fallbackTableMoved;
 				if (!needsDiscovery && TrackedRoomRenderers.Count > 0) {
-					if (UpdateTrackedRoomBounds(out var roomRemoved)) {
+					if (UpdateTrackedRoomBounds(camera.stereoEnabled, out var roomRemoved)) {
 						InvalidateShadowFitCache();
 					}
 					needsDiscovery = roomRemoved;
@@ -990,10 +1139,10 @@ namespace VisualPinball.Unity.Urp
 			var playfieldMatrix = _hasLocalShadowBounds && _shadowPlayfield != null
 				? _shadowPlayfield.transform.localToWorldMatrix
 				: Matrix4x4.identity;
-			var hasWorldBounds = TryGetCombinedWorldBounds(out var worldMin, out var worldMax);
-			var hasExtendedRoom = ComputeHasExtendedRoom(playfieldMatrix);
 			var stereo = camera.stereoEnabled;
-			ComputeShadowFit(camera.transform.position, camera.farClipPlane, playfieldMatrix,
+			var hasWorldBounds = TryGetCombinedWorldBounds(stereo, playfieldMatrix, out var worldMin, out var worldMax);
+			var hasExtendedRoom = ComputeHasExtendedRoom(stereo, playfieldMatrix);
+			ComputeShadowFit(stereo ? FittedHeadPosition(camera.transform.position) : camera.transform.position, camera.farClipPlane, playfieldMatrix,
 				_shadowLocalMin, _shadowLocalMax, _hasLocalShadowBounds,
 				worldMin, worldMax, hasWorldBounds,
 				original.CascadeBorder, original.Distance, stereo,
@@ -1031,10 +1180,13 @@ namespace VisualPinball.Unity.Urp
 			var playfieldMatrix = _hasLocalShadowBounds && _shadowPlayfield != null
 				? _shadowPlayfield.transform.localToWorldMatrix
 				: Matrix4x4.identity;
-			var hasWorldBounds = TryGetCombinedWorldBounds(out var worldMin, out var worldMax);
 			var original = _savedShadowPipelineState;
 			var stereo = activeCamera != null && activeCamera.stereoEnabled;
+			var hasWorldBounds = TryGetCombinedWorldBounds(stereo, playfieldMatrix, out var worldMin, out var worldMax);
 			var cameraPosition = activeCamera != null ? activeCamera.transform.position : Vector3.zero;
+			if (stereo) {
+				cameraPosition = _fittedHeadPosition = FittedHeadPosition(cameraPosition);
+			}
 			var cameraFarClip = activeCamera != null ? activeCamera.farClipPlane : 0f;
 			var snapshot = new ShadowFitSnapshot {
 				Pipeline = pipeline,
@@ -1046,11 +1198,12 @@ namespace VisualPinball.Unity.Urp
 				PlayfieldMatrix = playfieldMatrix,
 				HasLocalBounds = _hasLocalShadowBounds && activeCamera != null,
 				HasWorldBounds = hasWorldBounds && activeCamera != null,
+				ShadowThrow = stereo ? GetShadowThrow() : Vector3.zero,
 			};
 			if (_hasLastShadowFit && _lastShadowFit.Equals(snapshot)) {
 				return;
 			}
-			var hasExtendedRoom = ComputeHasExtendedRoom(playfieldMatrix);
+			var hasExtendedRoom = ComputeHasExtendedRoom(stereo, playfieldMatrix);
 			ComputeShadowFit(cameraPosition, cameraFarClip, playfieldMatrix,
 				_shadowLocalMin, _shadowLocalMax, snapshot.HasLocalBounds,
 				worldMin, worldMax, snapshot.HasWorldBounds,
@@ -1062,6 +1215,11 @@ namespace VisualPinball.Unity.Urp
 			_lastShadowFit = snapshot;
 			_hasLastShadowFit = true;
 		}
+
+		// Where the head was when the shadows were fitted to it last, until it's HeadStep away from there: it's never quite
+		// still, and shadows fitted anew with every frame shimmer.
+		private static Vector3 FittedHeadPosition(Vector3 position)
+			=> (position - _fittedHeadPosition).sqrMagnitude <= HeadStep * HeadStep ? _fittedHeadPosition : position;
 
 		private static void WriteShadowPipeline(UniversalRenderPipelineAsset pipeline, int cascades, float distance, float cascadeBorder, int originalResolution)
 		{
@@ -1138,7 +1296,7 @@ namespace VisualPinball.Unity.Urp
 						farthestSq = worldSq;
 					}
 				}
-				var geometryRequired = Mathf.Sqrt(farthestSq) + ShadowDistanceMargin;
+				var geometryRequired = Mathf.Sqrt(farthestSq) + ShadowDistanceMargin + (stereo ? HeadStep : 0f);
 				var desiredDistance = border >= 1f - 1e-4f
 					? geometryRequired
 					: geometryRequired / (1f - border);
@@ -1206,6 +1364,22 @@ namespace VisualPinball.Unity.Urp
 					light.shadows = original;
 					ShadowLights.Remove(light);
 					break;
+			}
+		}
+
+		/// <summary>
+		/// A room was shown or moved: a new one's lights get the shadows the graphics settings allow.
+		/// </summary>
+		internal static void RoomPlaced(Transform root)
+		{
+			if (root == null || root == _litRoom) {
+				return;
+			}
+			_litRoom = root;
+			_shadowBoundsDirty = true;
+			ForgetDestroyedLights();
+			foreach (var light in root.GetComponentsInChildren<Light>(true)) {
+				ApplyLightShadows(light);
 			}
 		}
 
@@ -1385,9 +1559,9 @@ namespace VisualPinball.Unity.Urp
 			if (GraphicsSettings.currentRenderPipeline is not UniversalRenderPipelineAsset pipeline) {
 				return;
 			}
-			var ssrEnabled = settings.ScreenSpaceReflections && HasBuildResourcesAndVariants(VpeEffect.ScreenSpaceReflections);
+			var ssrEnabled = !_vr && settings.ScreenSpaceReflections && HasBuildResourcesAndVariants(VpeEffect.ScreenSpaceReflections);
 			var aoEnabled = settings.AmbientOcclusion && HasBuildResourcesAndVariants(VpeEffect.AmbientOcclusion);
-			var giEnabled = settings.ScreenSpaceGlobalIllumination && HasSurfaceCacheRayTracingSupport()
+			var giEnabled = !_vr && settings.ScreenSpaceGlobalIllumination && HasSurfaceCacheRayTracingSupport()
 				&& HasBuildResourcesAndVariants(VpeEffect.ScreenSpaceGlobalIllumination);
 			foreach (var renderer in pipeline.rendererDataList) {
 				if (renderer == null) {
@@ -1431,13 +1605,92 @@ namespace VisualPinball.Unity.Urp
 			feature.SetActive(enabled);
 		}
 
+		// Whether the settings went to a headset's camera.
+		private static bool _vr;
+
+		// The pipeline assets a VR profile set the MSAA and the render scale of, with what they had before VPE
+		// changed them. URP renders a headset at its asset's render scale, not the eye textures' scale.
+		private static readonly System.Collections.Generic.Dictionary<UniversalRenderPipelineAsset, (int Msaa, float Scale)> VrAssets = new();
+
+		// Gives the assets other than the one a profile now holds their MSAA and scale back. The current asset's
+		// was just set by the upscaler again, from the same original, unless it didn't run.
+		private static void ReleaseVrAsset(UniversalRenderPipelineAsset held, bool upscalerSkipped)
+		{
+			if (VrAssets.Count == 0) {
+				return;
+			}
+			var current = GraphicsSettings.currentRenderPipeline as UniversalRenderPipelineAsset;
+			var released = new System.Collections.Generic.List<UniversalRenderPipelineAsset>();
+			foreach (var item in VrAssets) {
+				if (item.Key == held) {
+					continue;
+				}
+				if (item.Key != null && (item.Key != current || upscalerSkipped)) {
+					item.Key.msaaSampleCount = item.Value.Msaa;
+					item.Key.renderScale = item.Value.Scale;
+				}
+				released.Add(item.Key);
+			}
+			foreach (var asset in released) {
+				VrAssets.Remove(asset);
+			}
+		}
+
+		// before an XR display's first frame: the pipeline asset (the VR level's, selected by then) has the session's MSAA
+		// and scale already, so the eye targets aren't made twice; given back as the profile's are
+		private static void SeedVrAsset()
+		{
+			if (GraphicsSettings.currentRenderPipeline is not UniversalRenderPipelineAsset pipeline) {
+				return;
+			}
+			var original = OriginalState(pipeline);
+			VrAssets[pipeline] = (original.Msaa, original.Scale);
+			pipeline.msaaSampleCount = VpeVrGraphics.SessionMsaaSamples;
+			pipeline.renderScale = VpeVrGraphics.SessionResolutionScale;
+		}
+
 		/// <summary>The chosen anti-aliasing, or what the camera's cabinet projection allows instead.</summary>
 		internal static void ApplyCameraAntialiasing(Camera camera)
 		{
-			if (camera == null || !camera.TryGetComponent<UniversalAdditionalCameraData>(out var data)) {
+			// The headset's camera only: cabinet projection callbacks apply other cameras too, which wait for the
+			// desktop, since they share the pipeline asset the profile holds.
+			var vr = _vr && camera != null && camera == _vrCamera;
+			if (_vr && !vr && camera != null) {
+				return;
+			}
+			if (camera == null) {
+				ReleaseVrAsset(null, true);
+				return;
+			}
+			UniversalAdditionalCameraData data;
+			if (vr) {
+				// a headset's camera gets its anti-aliasing, whether it was set up for URP or not
+				data = camera.GetUniversalAdditionalCameraData();
+			} else if (!camera.TryGetComponent(out data)) {
+				ReleaseVrAsset(null, true);
 				return;
 			}
 			var upscaler = ApplyUpscaler(camera, data);
+			// A VR profile's MSAA and resolution scale, on the pipeline asset, which the upscaler gave its own back
+			// to just above; it's what the asset had again once the profile no longer applies, or another asset
+			// renders.
+			UniversalRenderPipelineAsset held = null;
+			if (vr && VpeVrGraphics.Active && GraphicsSettings.currentRenderPipeline is UniversalRenderPipelineAsset pipeline) {
+				var original = OriginalState(pipeline);
+				VrAssets[pipeline] = (original.Msaa, original.Scale);
+				// the session's: a change mid-session would make the eye targets again, which D3D12 doesn't survive
+				pipeline.msaaSampleCount = VpeVrGraphics.SessionMsaaSamples;
+				pipeline.renderScale = VpeVrGraphics.SessionResolutionScale;
+				held = pipeline;
+			}
+			ReleaseVrAsset(held, false);
+			// the table's look (bloom, tone mapping) is a post-process; the upscaler gives the camera its own
+			// switch back on the next apply
+			if (vr) {
+				data.renderPostProcessing = true;
+				// URP leaves TAA out on a camera that allows dynamic resolution; same restore
+				camera.allowDynamicResolution = false;
+			}
 			if (_antiAliasing >= 0) {
 				var requested = upscaler == VpeUpscaler.Stp ? VpeAntiAliasing.Taa : (VpeAntiAliasing)_antiAliasing;
 				var aa = CabinetProjection.EffectiveAntiAliasing(camera, requested);
@@ -1451,6 +1704,92 @@ namespace VisualPinball.Unity.Urp
 			if (data.antialiasing == AntialiasingMode.TemporalAntiAliasing) {
 				ApplyTemporalAntialiasing(data);
 			}
+		}
+
+		// The headset's camera the profile turned post-processing on and dynamic resolution off for. Another
+		// camera's apply doesn't reach it, so it gets its own values back when the settings go elsewhere.
+		private static Camera _vrCamera;
+
+		private static void ReleaseVrCamera(Camera keep)
+		{
+			if (ReferenceEquals(_vrCamera, null) || _vrCamera == keep) {
+				return;
+			}
+			if (_vrCamera != null && CameraStates.TryGetValue(_vrCamera, out var original)) {
+				_vrCamera.allowDynamicResolution = original.DynamicResolution;
+				if (_vrCamera.TryGetComponent<UniversalAdditionalCameraData>(out var data)) {
+					data.renderPostProcessing = original.PostProcessing;
+				}
+			}
+			_vrCamera = null;
+		}
+
+		// What a headset leaves out of the volumes, in a volume of its own above all others, so the tables'
+		// profiles keep what they say: no depth of field and no motion blur. Exists while the settings go to a
+		// headset.
+		private static Volume _vrVolume;
+
+		private static void ApplyVrVolume(Camera cam)
+		{
+			if (!_vr) {
+				DestroyVrVolume();
+				return;
+			}
+			var mask = cam != null && cam.TryGetComponent<UniversalAdditionalCameraData>(out var data) ? (int)data.volumeLayerMask : 1;
+			if (mask == 0) {
+				DestroyVrVolume(); // the camera sees no volume
+				return;
+			}
+			if (_vrVolume == null) {
+				var go = new GameObject("VPE VR Volume") { hideFlags = HideFlags.HideAndDontSave };
+				if (Application.isPlaying) {
+					UnityEngine.Object.DontDestroyOnLoad(go);
+				}
+				_vrVolume = go.AddComponent<Volume>();
+				_vrVolume.isGlobal = true;
+				_vrVolume.priority = float.MaxValue;
+				var profile = ScriptableObject.CreateInstance<VolumeProfile>();
+				profile.hideFlags = HideFlags.HideAndDontSave;
+				profile.name = "VPE VR";
+				var dof = profile.Add<DepthOfField>();
+				dof.mode.Override(DepthOfFieldMode.Off);
+				var blur = profile.Add<MotionBlur>();
+				blur.intensity.Override(0f);
+				_vrVolume.sharedProfile = profile;
+			}
+			// on a layer the camera sees: its lowest
+			var layer = 0;
+			while ((mask & (1 << layer)) == 0) {
+				layer++;
+			}
+			_vrVolume.gameObject.layer = layer;
+		}
+
+		private static void DestroyVrVolume(bool immediately = false)
+		{
+			if (ReferenceEquals(_vrVolume, null)) {
+				return;
+			}
+			if (_vrVolume != null) {
+				var profile = _vrVolume.sharedProfile;
+				var go = _vrVolume.gameObject;
+				// the profile doesn't take its components along
+				var components = profile != null ? profile.components.ToArray() : System.Array.Empty<VolumeComponent>();
+				if (Application.isPlaying && !immediately) {
+					UnityEngine.Object.Destroy(go);
+					UnityEngine.Object.Destroy(profile);
+					foreach (var component in components) {
+						UnityEngine.Object.Destroy(component);
+					}
+				} else {
+					UnityEngine.Object.DestroyImmediate(go);
+					UnityEngine.Object.DestroyImmediate(profile);
+					foreach (var component in components) {
+						UnityEngine.Object.DestroyImmediate(component);
+					}
+				}
+			}
+			_vrVolume = null;
 		}
 
 		// With the whole table in view, wire ramps, rails and plastic edges are thinner than a pixel, and
@@ -1473,7 +1812,7 @@ namespace VisualPinball.Unity.Urp
 			var volumes = UnityEngine.Object.FindObjectsByType<Volume>(FindObjectsInactive.Exclude);
 			Volume best = null;
 			foreach (var volume in volumes) {
-				if (volume.isGlobal && volume.enabled && (best == null || volume.priority > best.priority)) {
+				if (volume.isGlobal && volume.enabled && volume != _vrVolume && (best == null || volume.priority > best.priority)) {
 					best = volume;
 				}
 			}
@@ -1498,6 +1837,11 @@ namespace VisualPinball.Unity.Urp
 				} else {
 					Force(bloom, bloom.intensity, 0f);
 				}
+			}
+			// in VR, reflections are off and the VR volume turns the blur off above the table's volume, which keeps
+			// what it had
+			if (_vr) {
+				return;
 			}
 			ApplyReflectionQuality(profile, settings.ScreenSpaceReflections, (VpeReflectionQuality)Mathf.Clamp(settings.ReflectionQuality, 0, 2));
 #if SURFACE_CACHE_SUPPORTED || UNITY_EDITOR

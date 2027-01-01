@@ -83,9 +83,64 @@ Shader "Hidden/VPE/URP/Translucent"
 		float4 _VpeTransmissionLights; // x: additional light count, y: any Forward culling masks
 		float4 _VpeExcludedLayers[(MAX_VISIBLE_LIGHTS + 3) / 4];
 
+		// URP's clusters name the lamps for a pixel themselves, and OpenGL ES has no room for these arrays nor many lamps.
+		#if USE_CLUSTER_LIGHT_LOOP || defined(SHADER_API_GLES3)
+			#define LAMPS_IN_SLICES 0
+		#else
+			#define LAMPS_IN_SLICES 1
+		#endif
+		#if LAMPS_IN_SLICES
+		// The lamps in the order of URP's own arrays, but with all that most of them need side by side: position and
+		// 1 / range^2, direction and cone offset, color and cone scale. Then which of them reach into which slice
+		// of the ground plane. See UrpTransmissionLamps.cs.
+		float4 _VpeLamps[3 * MAX_VISIBLE_LIGHTS];
+		#define LAMP_SLICES 64
+		float4 _VpeLampSliceMasks[2 * LAMP_SLICES * 2]; // 256 bits per slice, first along X, then along Z
+		float4 _VpeLampSliceLayout; // xy: start, zw: slices per meter
+		#endif
+
 		uint ExcludedLayers(uint index)
 		{
-			return asuint(_VpeExcludedLayers[index / 4][index % 4]);
+			return asuint(_VpeExcludedLayers[index / 4])[index % 4];
+		}
+
+		void AddTransmittedLamp(uint lightIndex, float4 positionAndInvRangeSqr, float4 directionAndConeOffset, float4 colorAndConeScale,
+			float3 positionWS, half3 normalWS, uint layers, uint possibleLayers, half4 shadowMask, inout float3 irradiance)
+		{
+			float3 toLamp = positionAndInvRangeSqr.xyz - positionWS;
+			float distanceSqr = dot(toLamp, toLamp);
+			// Reject front-facing and out-of-range lamps before anything else is read for them.
+			if (dot(toLamp, normalWS) >= 0 || distanceSqr * positionAndInvRangeSqr.w >= 1) return;
+			distanceSqr = max(distanceSqr, HALF_MIN);
+			float invDistance = rsqrt(distanceSqr);
+			half3 direction = half3(toLamp * invDistance);
+			half2 falloff = half2(positionAndInvRangeSqr.w, 0);
+		#if defined(_LIGHT_FALLOFF_QUADRATIC)
+			falloff.y = _AdditionalLightsAttenuation[lightIndex].y;
+		#endif
+			// The same terms as in URP's GetAdditionalPerObjectLight().
+		#if (UNITY_PLATFORM_META_QUEST)
+			float attenuation = DistanceAttenuation(distanceSqr, falloff, invDistance);
+		#else
+			float attenuation = DistanceAttenuation(distanceSqr, falloff);
+		#endif
+		#if !(META_QUEST_NO_SPOTLIGHTS_LIGHT_LOOP)
+			attenuation *= AngleAttenuation(directionAndConeOffset.xyz, direction, half2(colorAndConeScale.w, directionAndConeOffset.w));
+		#endif
+			// The cone misses this point.
+			if (attenuation <= 0) return;
+			[branch] if (_VpeTransmissionLights.y != 0) {
+				if ((possibleLayers & ExcludedLayers(lightIndex)) != 0) return;
+			}
+			if (_LIGHT_LAYERS) {
+				if (!IsMatchingLightLayer(asuint(_AdditionalLightsLayerMasks[lightIndex]), layers)) return;
+			}
+
+			half shadow = AdditionalLightShadow(lightIndex, positionWS, direction,
+				shadowMask, _AdditionalLightsOcclusionProbes[lightIndex], true);
+			half3 color = colorAndConeScale.rgb * SampleAdditionalLightCookie(lightIndex, positionWS);
+			half back = saturate(-dot(normalWS, direction));
+			irradiance += color * (attenuation * shadow * back);
 		}
 
 		float3 TransmittedLight(float3 positionWS, half3 normalWS, float4 positionCS, float2 uv, half4 shadowMask)
@@ -109,24 +164,31 @@ Shader "Hidden/VPE/URP/Translucent"
 			// Clustered URP supplies per-pixel indices. Otherwise use URP's full buffer:
 			// a lamp directly under a long plastic can miss the per-object shortlist.
 			uint count = min((uint)_VpeTransmissionLights.x, (uint)MAX_VISIBLE_LIGHTS);
+		#if !LAMPS_IN_SLICES
 			LIGHT_LOOP_BEGIN(count)
 				float4 position = _AdditionalLightsPosition[lightIndex];
-				float3 toLamp = position.xyz - positionWS;
-				// Reject directional, front-facing and out-of-range lights before shadow sampling.
-				if (position.w == 0 || dot(toLamp, normalWS) >= 0 ||
-					dot(toLamp, toLamp) * _AdditionalLightsAttenuation[lightIndex].x >= 1) continue;
-				[branch] if (_VpeTransmissionLights.y != 0) {
-					if ((possibleLayers & ExcludedLayers(lightIndex)) != 0) continue;
-				}
-
-				Light lamp = GetAdditionalPerObjectLight(lightIndex, positionWS);
-				if (!IsMatchingLightLayer(lamp, layers)) continue;
-				half shadow = AdditionalLightShadow(lightIndex, positionWS, lamp.direction,
-					shadowMask, _AdditionalLightsOcclusionProbes[lightIndex], true);
-				half3 color = lamp.color * SampleAdditionalLightCookie(lightIndex, positionWS);
-				half back = saturate(-dot(normalWS, lamp.direction));
-				irradiance += color * (lamp.distanceAttenuation * shadow * back);
+				if (position.w == 0) continue; // directional
+				float4 attenuation = _AdditionalLightsAttenuation[lightIndex];
+				AddTransmittedLamp(lightIndex, float4(position.xyz, attenuation.x),
+					float4(_AdditionalLightsSpotDir[lightIndex].xyz, attenuation.w), float4(_AdditionalLightsColor[lightIndex].rgb, attenuation.z),
+					positionWS, normalWS, layers, possibleLayers, shadowMask, irradiance);
 			LIGHT_LOOP_END
+		#else
+			// Only the lamps that reach into both of this point's slices.
+			uint2 slice = (uint2)clamp((positionWS.xz - _VpeLampSliceLayout.xy) * _VpeLampSliceLayout.zw, 0, LAMP_SLICES - 1);
+			slice.y += LAMP_SLICES;
+			[loop] for (uint word = 0; word * 32 < count; word++) {
+				// Convert before picking the component: picking can be float math, which drops lone low bits.
+				uint lamps = asuint(_VpeLampSliceMasks[slice.x * 2 + word / 4])[word % 4]
+					& asuint(_VpeLampSliceMasks[slice.y * 2 + word / 4])[word % 4];
+				[loop] while (lamps != 0) {
+					uint lightIndex = word * 32 + firstbitlow(lamps);
+					lamps &= lamps - 1;
+					AddTransmittedLamp(lightIndex, _VpeLamps[3 * lightIndex], _VpeLamps[3 * lightIndex + 1], _VpeLamps[3 * lightIndex + 2],
+						positionWS, normalWS, layers, possibleLayers, shadowMask, irradiance);
+				}
+			}
+		#endif
 			// Approximate the HDRP plastic profiles: a thin print passes 60% of the
 			// incident light, falling by three stops across the thickness range.
 			half sampleValue = SAMPLE_TEXTURE2D(_ThicknessMap, sampler_ThicknessMap, uv).r;

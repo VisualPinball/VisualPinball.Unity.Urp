@@ -12,7 +12,7 @@ using Object = UnityEngine.Object;
 namespace VisualPinball.Unity.Urp
 {
 	/// <summary>
-	/// Shares the camera's visible light count with translucent plastics, enables insert cover refraction only when the camera supplies both
+	/// Shares the camera's visible lights with translucent plastics, enables insert cover refraction only when the camera supplies both
 	/// scene buffers, and enqueues lightweight RenderGraph passes that hoist the 5-tap mip-6 sky average from
 	/// <c>InsertOptics.hlsl</c> into a 1x1 <c>R32_SFloat</c> texture (<c>_VpeSkyAverageTex</c>) after all
 	/// <c>beginCameraRendering</c> callbacks and per-camera shader setup have completed.
@@ -22,6 +22,9 @@ namespace VisualPinball.Unity.Urp
 		private static readonly int SceneColorAvailable = Shader.PropertyToID("_VpeInsertSceneColorAvailable");
 		private static readonly int TransmissionLights = Shader.PropertyToID("_VpeTransmissionLights");
 		private static readonly int ExcludedLayers = Shader.PropertyToID("_VpeExcludedLayers");
+		private static readonly int Lamps = Shader.PropertyToID("_VpeLamps");
+		private static readonly int LampSliceMasks = Shader.PropertyToID("_VpeLampSliceMasks");
+		private static readonly int LampSliceLayout = Shader.PropertyToID("_VpeLampSliceLayout");
 		private static readonly HashSet<ScriptableRenderer> EnqueuedRenderers = new();
 
 		private static ComputeSkyAveragePass _computePass;
@@ -36,6 +39,8 @@ namespace VisualPinball.Unity.Urp
 		{
 			public int AdditionalLightCount;
 			public bool HasMaskedLights;
+			public bool HasLamps;
+			public readonly UrpTransmissionLamps Lamps = new();
 			public readonly Vector4[] Exclusions = new Vector4[(UnityEngine.Rendering.Universal.UniversalRenderPipeline.maxVisibleAdditionalLights + 3) / 4];
 			public bool Valid;
 			public ComputeShader Shader;
@@ -89,7 +94,13 @@ namespace VisualPinball.Unity.Urp
 				var lights = frameData.Get<UniversalLightData>();
 				passData.AdditionalLightCount = lights.additionalLightsCount;
 				passData.HasMaskedLights = false;
-				if (frameData.Get<UniversalRenderingData>().renderingMode == RenderingMode.Forward) {
+				var renderingMode = frameData.Get<UniversalRenderingData>().renderingMode;
+				// The clustered modes have their own per-pixel lists.
+				passData.HasLamps = lights.additionalLightsCount > 0 && renderingMode is RenderingMode.Forward or RenderingMode.Deferred;
+				if (passData.HasLamps) {
+					passData.Lamps.Update(lights);
+				}
+				if (renderingMode == RenderingMode.Forward) {
 					// Match URP's additional-light order. Layers the camera cannot see
 					// cannot contain the sampled surface, so ignore those restrictions.
 					var visibleLayers = camera.cullingMask;
@@ -111,6 +122,11 @@ namespace VisualPinball.Unity.Urp
 				builder.SetRenderFunc(static (ComputePassData data, UnsafeGraphContext ctx) => {
 					var cmd = ctx.cmd;
 					cmd.SetGlobalVector(TransmissionLights, new Vector4(data.AdditionalLightCount, data.HasMaskedLights ? 1f : 0f, 0f, 0f));
+					if (data.HasLamps) {
+						cmd.SetGlobalVectorArray(Lamps, data.Lamps.Lamps);
+						cmd.SetGlobalVector(LampSliceLayout, data.Lamps.Layout);
+						cmd.SetGlobalVectorArray(LampSliceMasks, data.Lamps.Masks);
+					}
 					if (data.HasMaskedLights) {
 						cmd.SetGlobalVectorArray(ExcludedLayers, data.Exclusions);
 					}

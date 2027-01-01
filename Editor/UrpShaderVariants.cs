@@ -27,7 +27,7 @@ namespace VisualPinball.Unity.Urp
 	/// </summary>
 	///
 	/// <remarks>
-	/// The resolver builds lit, triplanar and translucent materials at runtime and switches shader_feature keywords
+	/// The resolver builds lit, unlit, triplanar and translucent materials at runtime and switches shader_feature keywords
 	/// (surface type, mask map, normal map, ...). A build only compiles the shader_feature variants that
 	/// materials or variant collections in the build use, and no material in the build uses most of these.
 	/// Without them, the runtime materials fall back to stripped variants: mask-driven metals turn into white
@@ -38,6 +38,7 @@ namespace VisualPinball.Unity.Urp
 	{
 		public const string CollectionPath = "Packages/org.visualpinball.engine.unity.urp/Assets/Resources/Shaders/VpeUrpResolverVariants.shadervariants";
 
+		private const string UnlitShaderName = "Universal Render Pipeline/Unlit";
 		private const string LitShaderName = "Universal Render Pipeline/Lit";
 		private const string TriplanarShaderPath = "Packages/org.visualpinball.engine.unity.urp/Assets/Resources/Shaders/VpeUrpLitTriplanar.shader";
 		private const string TranslucentShaderPath = "Packages/org.visualpinball.engine.unity.urp/Assets/Resources/Shaders/VpeUrpTranslucent.shader";
@@ -65,6 +66,28 @@ namespace VisualPinball.Unity.Urp
 		// UrpProjectedMapping: triplanar without, planar with this keyword.
 		private const string PlanarKeyword = "_VPE_MAPPING_PLANAR";
 
+		// The unlit material's (BuildUnlit): URP/Unlit has no premultiply keyword.
+		private static readonly string[][] UnlitSurfaces = {
+			new string[0],
+			new[] { "_ALPHATEST_ON" },
+			new[] { "_SURFACE_TYPE_TRANSPARENT", "_TRANSPARENT_RECEIVE_FOG" },
+		};
+
+		// URP/Unlit's forward pass has no LightMode tag, which a variant collection files under the Normal pass type; its
+		// tagged passes (GBuffer, depth, motion vectors) are of the SRP type and only know the alpha test.
+		private static readonly string[][] UnlitTaggedSurfaces = { new string[0], new[] { "_ALPHATEST_ON" } };
+
+		private static IEnumerable<(Shader shader, PassType pass, IEnumerable<string[]> keywords)> ResolverPasses()
+		{
+			foreach (var (shader, keywords) in ResolverShaders()) {
+				yield return (shader, PassType.ScriptableRenderPipeline, keywords);
+				yield return (shader, PassType.ShadowCaster, ShadowKeywordSets);
+			}
+			var unlit = Shader.Find(UnlitShaderName);
+			yield return (unlit, PassType.Normal, UnlitSurfaces);
+			yield return (unlit, PassType.ScriptableRenderPipeline, UnlitTaggedSurfaces);
+		}
+
 		private static IEnumerable<(Shader shader, IEnumerable<string[]> keywords)> ResolverShaders()
 		{
 			yield return (Shader.Find(LitShaderName), KeywordSets(false));
@@ -78,14 +101,13 @@ namespace VisualPinball.Unity.Urp
 		{
 			var collection = new ShaderVariantCollection { name = System.IO.Path.GetFileNameWithoutExtension(CollectionPath) };
 			var added = 0;
-			foreach (var (shader, keywords) in ResolverShaders()) {
+			foreach (var (shader, pass, keywords) in ResolverPasses()) {
 				if (!shader) {
 					Debug.LogError("UrpShaderVariants: missing resolver shader.");
 					Object.DestroyImmediate(collection);
 					return;
 				}
-				added += Add(collection, shader, PassType.ScriptableRenderPipeline, keywords)
-					+ Add(collection, shader, PassType.ShadowCaster, ShadowKeywordSets);
+				added += Add(collection, shader, pass, keywords);
 			}
 
 			var existing = AssetDatabase.LoadAssetAtPath<ShaderVariantCollection>(CollectionPath);
@@ -127,14 +149,12 @@ namespace VisualPinball.Unity.Urp
 		public static IEnumerable<string> Missing()
 		{
 			var collection = AssetDatabase.LoadAssetAtPath<ShaderVariantCollection>(CollectionPath);
-			foreach (var (shader, keywordSets) in ResolverShaders()) {
+			foreach (var (shader, passType, keywordSets) in ResolverPasses()) {
 				if (!collection || !shader) {
 					yield return $"{CollectionPath} or its shaders are missing";
 					yield break;
 				}
-				var sets = keywordSets.Select(k => (PassType.ScriptableRenderPipeline, k))
-					.Concat(ShadowKeywordSets.Select(k => (PassType.ShadowCaster, k)));
-				foreach (var (passType, keywords) in sets) {
+				foreach (var keywords in keywordSets) {
 					ShaderVariantCollection.ShaderVariant variant;
 					try {
 						variant = new ShaderVariantCollection.ShaderVariant(shader, passType, keywords);

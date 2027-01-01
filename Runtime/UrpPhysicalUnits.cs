@@ -17,6 +17,7 @@
 // ReSharper disable CheckNamespace
 
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace VisualPinball.Unity.Urp
 {
@@ -60,19 +61,49 @@ namespace VisualPinball.Unity.Urp
 		// follows the lamp state (GI string off → playfield goes dark, as in HDRP).
 		public const float LightRangeMultiplier = 3.5f;
 
+		// URP lights area lights only when baked: a realtime rectangle or disc becomes a wide spot along
+		// its normal, a tube a point light, each in candela, so they light the scene instead of vanishing.
+		// Light.intensity holds an area light's native value whatever unit the inspector shows: luminance
+		// (nits) for rectangles and discs, whose on-axis intensity is that times their area, and for tubes
+		// the intensity per metre of Unity's line convention (LightUnitUtils), times their length.
+		public static void ToPunctual(Light light)
+		{
+			switch (light.type) {
+				case LightType.Rectangle:
+					light.intensity *= light.areaSize.x * light.areaSize.y;
+					break;
+				case LightType.Disc:
+					light.intensity *= Mathf.PI * light.areaSize.x * light.areaSize.x;
+					break;
+				case LightType.Tube:
+					light.intensity *= light.areaSize.x;
+					light.type = LightType.Point;
+					light.lightUnit = LightUnit.Candela;
+					return;
+				default:
+					return;
+			}
+			light.type = LightType.Spot;
+			light.spotAngle = 160f;
+			light.innerSpotAngle = 60f;
+			light.lightUnit = LightUnit.Candela;
+		}
+
 		/// <summary>The exposure value at ISO 100 of a camera with the given aperture (f-number), shutter time (s) and ISO.</summary>
 		public static float Ev100(float aperture, float shutterSeconds, float iso)
 			=> Mathf.Log(aperture * aperture / shutterSeconds * 100f / iso, 2f);
 
 		// Registered with VpeLightUnitAdjuster at bootstrap; runs after each restored light
-		// profile has been applied with its authored (HDRP-physical) values.
-		public static void AdjustRestoredLight(Light light)
+		// profile has been applied with its authored (HDRP-physical) values. A room's lights keep their
+		// authored range: the longer reach stands in for the bounce of the table's lamps only.
+		public static void AdjustRestoredLight(Light light, bool room)
 		{
 			if (!light) {
 				return;
 			}
+			ToPunctual(light);
 			light.intensity *= LightScale;
-			if (light.type is LightType.Point or LightType.Spot) {
+			if (!room && light.type is LightType.Point or LightType.Spot) {
 				light.range *= LightRangeMultiplier;
 			}
 		}
